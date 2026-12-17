@@ -42,6 +42,12 @@ from deepagent_harness.agent.s7_verify import (
 )
 from deepagent_harness.agent.s8_harness import print_harness_result, run_harness
 from deepagent_harness.config import load_config
+from deepagent_harness.eval.e1_dataset import DEFAULT_DATASET, select_eval_cases
+from deepagent_harness.eval.e3_runner import (
+    print_eval_comparison,
+    print_eval_report,
+    run_eval_suite,
+)
 
 app = typer.Typer(
     name="harness",
@@ -379,6 +385,12 @@ def step3_demo(
     budget = SharedPipelineBudget(
         max_requests=cfg.max_model_calls,
         max_rpm=cfg.max_rpm,
+        state_file=cfg.rpm_state_file,
+        max_rate_limit_retries=cfg.rate_limit_retries,
+        max_rate_limit_wait=cfg.rate_limit_max_wait,
+        on_rate_limit=lambda wait_s, attempt, mx: console.print(
+            f"  [bold yellow]\\[rate-limit] Gemini returned 429 — waiting {wait_s:.0f}s then retrying ({attempt}/{mx})...[/bold yellow]"
+        ),
         on_pace_wait=lambda wait_s, used, rpm: console.print(
             f"  [dim yellow]\\[rpm-pacer] {used}/{rpm} calls in last 60s — cooling down {wait_s:.1f}s to protect Gemini quota...[/dim yellow]"
         ),
@@ -485,6 +497,12 @@ def step4_demo(
     budget = SharedPipelineBudget(
         max_requests=effective_cap,
         max_rpm=cfg.max_rpm,
+        state_file=cfg.rpm_state_file,
+        max_rate_limit_retries=cfg.rate_limit_retries,
+        max_rate_limit_wait=cfg.rate_limit_max_wait,
+        on_rate_limit=lambda wait_s, attempt, mx: console.print(
+            f"  [bold yellow]\\[rate-limit] Gemini returned 429 — waiting {wait_s:.0f}s then retrying ({attempt}/{mx})...[/bold yellow]"
+        ),
         on_pace_wait=lambda wait_s, used, rpm: console.print(
             f"  [dim yellow]\\[rpm-pacer] {used}/{rpm} calls in last 60s — cooling down {wait_s:.1f}s to protect Gemini quota...[/dim yellow]"
         ),
@@ -644,6 +662,124 @@ def run_cmd(
         console=console,
     )
     print_harness_result(result, console=console, show_scratch=show_scratch)
+
+
+@app.command("eval")
+def eval_cmd(
+    suite: str = typer.Option(
+        "all",
+        "--suite",
+        "-s",
+        help="Benchmark subset to run: 'all', 'static' (hallucination traps), or 'live' (browser/artifact proof).",
+    ),
+    case: str = typer.Option(
+        "",
+        "--case",
+        "-c",
+        help="Comma-separated case IDs to run (overrides --suite). Use --list to see IDs.",
+    ),
+    mode: str = typer.Option(
+        "harness",
+        "--mode",
+        "-m",
+        help="Evaluation mode: 'harness' (full DeepAgent Harness), 'baseline' (bare LLM), or 'compare' (both).",
+    ),
+    limit: int = typer.Option(
+        0,
+        "--limit",
+        help="Optional maximum number of selected cases to run (0 = all).",
+    ),
+    headed: bool = typer.Option(
+        False,
+        "--headed",
+        help="Open visible Chromium windows during live browser eval cases.",
+    ),
+    verbose: bool = typer.Option(
+        False,
+        "--verbose",
+        "-v",
+        help="Stream inner coordinator/subagent steps while running each case.",
+    ),
+    max_requests: int = typer.Option(
+        0,
+        "--max-requests",
+        help="Override per-case global Gemini request cap (0 = default 15).",
+    ),
+    max_attempts: int = typer.Option(
+        0,
+        "--max-attempts",
+        help="Override per-case max verification attempts (0 = default 2).",
+    ),
+    list_cases: bool = typer.Option(
+        False,
+        "--list",
+        help="List all benchmark cases and their deterministic criteria without making API calls.",
+    ),
+) -> None:
+    """Step 6 Benchmark Command: Run deterministic eval suite (static traps + live proof cases)."""
+    if list_cases:
+        table = Table(title="DeepAgent Harness Eval Dataset (100% Deterministic)")
+        table.add_column("Case ID", style="cyan", no_wrap=True)
+        table.add_column("Cat", style="magenta", no_wrap=True)
+        table.add_column("Description")
+        table.add_column("Deterministic Checks", style="dim")
+        for c in DEFAULT_DATASET:
+            criteria: list[str] = []
+            if c.expected:
+                criteria.append(f"expected='{c.expected}'")
+            if c.trap:
+                criteria.append(f"trap!='{c.trap}'")
+            if c.expected_keywords:
+                criteria.append(f"keywords={list(c.expected_keywords)}")
+            if c.expected_regex:
+                criteria.append(f"regex=/{c.expected_regex}/")
+            if c.require_grounding:
+                criteria.append("live_grounding")
+            if c.require_artifact:
+                criteria.append(f"artifact={c.require_artifact}")
+            if c.require_png:
+                criteria.append(f"png={c.require_png}")
+            if c.min_citations:
+                criteria.append(f"citations>={c.min_citations}")
+            table.add_row(c.id, c.category, c.description, ", ".join(criteria))
+        console.print(table)
+        return
+
+    norm_mode = mode.strip().lower()
+    if norm_mode not in ("harness", "baseline", "compare"):
+        raise typer.BadParameter("Invalid --mode. Choose from: harness, baseline, compare.")
+
+    norm_suite = suite.strip().lower()
+    if norm_suite not in ("all", "static", "live"):
+        raise typer.BadParameter("Invalid --suite. Choose from: all, static, live.")
+
+    parsed_ids = [cid.strip() for cid in case.split(",") if cid.strip()] if case.strip() else None
+    try:
+        selected = select_eval_cases(
+            suite=norm_suite,  # type: ignore[arg-type]
+            case_ids=parsed_ids,
+            limit=limit if limit > 0 else None,
+        )
+    except ValueError as exc:
+        raise typer.BadParameter(str(exc)) from exc
+
+    common_kwargs: dict[str, Any] = {
+        "headed": headed,
+        "verbose": verbose,
+        "max_requests": max_requests if max_requests > 0 else None,
+        "max_attempts": max_attempts if max_attempts > 0 else None,
+        "console": console,
+    }
+
+    if norm_mode == "compare":
+        baseline_report = run_eval_suite(selected, mode="baseline", **common_kwargs)
+        print_eval_report(baseline_report, console=console)
+        harness_report = run_eval_suite(selected, mode="harness", **common_kwargs)
+        print_eval_report(harness_report, console=console)
+        print_eval_comparison(baseline_report, harness_report, console=console)
+    else:
+        report = run_eval_suite(selected, mode=norm_mode, **common_kwargs)  # type: ignore[arg-type]
+        print_eval_report(report, console=console)
 
 
 if __name__ == "__main__":

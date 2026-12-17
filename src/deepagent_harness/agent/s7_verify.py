@@ -110,10 +110,10 @@ def require_non_empty_answer(min_chars: int = 20) -> VerifierFn:
 
     def _check(snapshot: HarnessAttemptSnapshot) -> VerifyResult:
         cleaned = (snapshot.answer or "").strip()
-        if "[PIPELINE REQUEST CAP REACHED" in cleaned:
+        if "[PIPELINE REQUEST CAP REACHED" in cleaned or "[GEMINI RATE LIMIT" in cleaned:
             return VerifyResult(
                 passed=False,
-                reason="Pipeline hit global Gemini request cap before completing final answer.",
+                reason="Pipeline stopped early (global request cap or Gemini rate limit) before completing final answer.",
                 fatal=True,
             )
         if len(cleaned) < min_chars:

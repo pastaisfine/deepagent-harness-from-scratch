@@ -154,6 +154,17 @@ def run_harness(
     budget = SharedPipelineBudget(
         max_requests=effective_cap,
         max_rpm=effective_rpm,
+        state_file=cfg.rpm_state_file,
+        max_rate_limit_retries=cfg.rate_limit_retries,
+        max_rate_limit_wait=cfg.rate_limit_max_wait,
+        on_rate_limit=(
+            None
+            if quiet
+            else lambda wait_s, attempt, max_retries: ui.print(
+                f"  [bold yellow]\\[rate-limit] Gemini returned 429 — waiting {wait_s:.0f}s "
+                f"then retrying ({attempt}/{max_retries})...[/bold yellow]"
+            )
+        ),
         on_pace_wait=(
             None
             if quiet

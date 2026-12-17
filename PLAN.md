@@ -136,7 +136,7 @@ We build and test one layer at a time so every concept clicks:
 - [x] **Step 5 — Outer Harness Lifecycle, Verification & In-Thread Retry (`s7_verify.py`, `s8_harness.py`, `cli.py`)**
   - Assemble single-shot `run_harness()` lifecycle (`try / finally` browser teardown, Rich iteration & token/cache trace, post-run deterministic `verify`, and **in-thread feedback retry** `max_attempts=2` preserving `/scratch/` notes).
   - Run Demo 1 & Demo 2 end-to-end.
-- [ ] **Step 6 — The `eval/` Benchmark Suite (`e1_dataset.py`, `e2_scorers.py`, `e3_runner.py`, `tests/`)**
+- [x] **Step 6 — The `eval/` Benchmark Suite (`e1_dataset.py`, `e2_scorers.py`, `e3_runner.py`, `tests/`)**
   - Build 100% deterministic scorers across static-fact hallucination trap cases and live artifact/trace proof cases + `uv run harness eval` Rich table + `pytest` unit tests.
 - [ ] **Step 7 (Optional Bonus) — Docker Virtual Desktop Computer-Use Container**
   - Implement a sandboxed `DockerDesktopSession` (`Xvfb` + lightweight Linux window manager inside Docker) behind a shared `ComputerSession` interface (`--env desktop`) so OS-level computer-use cannot touch your live Hyprland desktop.

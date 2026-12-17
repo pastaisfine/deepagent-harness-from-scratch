@@ -35,6 +35,11 @@ class HarnessConfig(BaseModel):
     max_tool_calls: int = Field(default=20, ge=1)
     max_attempts: int = Field(default=2, ge=1)
 
+    # Quota protection: shared on-disk RPM window (None = per-process only) + 429 retry
+    rpm_state_file: Path | None = Field(default=None)
+    rate_limit_retries: int = Field(default=2, ge=0)
+    rate_limit_max_wait: float = Field(default=90.0, ge=0)
+
     # Computer-use viewport
     viewport_width: int = Field(default=1280, ge=320)
     viewport_height: int = Field(default=800, ge=240)
@@ -58,9 +63,22 @@ def load_config() -> HarnessConfig:
             return raw  # type: ignore[return-value]
         return default
 
+    model_name = os.getenv("HARNESS_MODEL", "gemini-3.5-flash-lite").strip()
+
+    # Google counts RPM per project + per model, so the window file is keyed by model.
+    raw_state = os.getenv("HARNESS_RPM_STATE_FILE")
+    if raw_state is None:
+        rpm_state_file: Path | None = (
+            Path.home() / ".cache" / "deepagent-harness" / f"rpm-{model_name}.json"
+        )
+    elif raw_state.strip().lower() in ("", "off", "none", "0"):
+        rpm_state_file = None
+    else:
+        rpm_state_file = Path(raw_state.strip()).expanduser()
+
     return HarnessConfig(
         gemini_api_key=api_key.strip(),
-        model_name=os.getenv("HARNESS_MODEL", "gemini-3.5-flash-lite").strip(),
+        model_name=model_name,
         coordinator_thinking=_thinking("HARNESS_COORDINATOR_THINKING", "medium"),
         browser_thinking=_thinking("HARNESS_BROWSER_THINKING", "medium"),
         researcher_thinking=_thinking("HARNESS_RESEARCHER_THINKING", "low"),
@@ -68,4 +86,7 @@ def load_config() -> HarnessConfig:
         max_rpm=int(os.getenv("HARNESS_MAX_RPM", "12")),
         max_tool_calls=int(os.getenv("HARNESS_MAX_TOOL_CALLS", "20")),
         max_attempts=int(os.getenv("HARNESS_MAX_ATTEMPTS", "2")),
+        rpm_state_file=rpm_state_file,
+        rate_limit_retries=int(os.getenv("HARNESS_RATE_LIMIT_RETRIES", "2")),
+        rate_limit_max_wait=float(os.getenv("HARNESS_RATE_LIMIT_MAX_WAIT", "90")),
     )
