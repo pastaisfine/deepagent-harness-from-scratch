@@ -23,6 +23,7 @@ from deepagent_harness.agent.s1_model import (
 from deepagent_harness.agent.s2_environment import ComputerBrowserSession
 from deepagent_harness.agent.s3_tools import create_browser_tools, create_research_tools
 from deepagent_harness.agent.s4_backends import build_hybrid_backend
+from deepagent_harness.agent.s5_subagents import build_context_middleware, build_subagents
 from deepagent_harness.config import load_config
 
 app = typer.Typer(
@@ -52,17 +53,25 @@ def _stream_agent_trace(
     agent: Any,
     task: str,
     run_config: dict[str, Any],
-) -> tuple[str, TokenUsageStats]:
-    """Stream a Deep Agent run to the terminal and return `(final_answer, token_totals)`."""
-    totals = TokenUsageStats()
-    step_num = 0
+) -> tuple[str, TokenUsageStats, TokenUsageStats]:
+    """Stream Coordinator + Subagent steps (`subgraphs=True`).
+
+    Returns `(final_answer, coordinator_tokens, subagent_tokens)` so you can see
+    context quarantine in action (heavy screenshots/HTML stay in `subagent_tokens`!).
+    """
+    coord_totals = TokenUsageStats()
+    sub_totals = TokenUsageStats()
+    coord_iter = 0
+    sub_iter = 0
     final_answer = ""
 
-    for chunk in agent.stream(
+    for namespace, chunk in agent.stream(
         {"messages": [{"role": "user", "content": task}]},
         config=run_config,
         stream_mode="updates",
+        subgraphs=True,
     ):
+        is_subagent = len(namespace) > 0
         for _node_name, update in chunk.items():
             if not isinstance(update, dict):
                 continue
@@ -72,33 +81,61 @@ def _stream_agent_trace(
 
             for msg in messages:
                 if isinstance(msg, AIMessage):
-                    step_num += 1
                     usage = extract_token_usage(msg)
-                    totals.add(usage)
                     cache_note = f", cached={usage.cached_tokens}" if usage.cached_tokens else ""
                     token_tag = (
                         f"[dim](in={usage.input_tokens}{cache_note}, "
                         f"out={usage.output_tokens}, think={usage.reasoning_tokens})[/dim]"
                     )
 
-                    if msg.tool_calls:
-                        console.print(
-                            f"[bold yellow]\\[iter {step_num}][/bold yellow] "
-                            f"{len(msg.tool_calls)} tool call(s) {token_tag}"
-                        )
-                        for tc in msg.tool_calls:
-                            args_preview = escape(str(tc["args"]))
-                            if len(args_preview) > 140:
-                                args_preview = args_preview[:140] + "..."
-                            console.print(f"  [cyan]-> {tc['name']}[/cyan]({args_preview})")
+                    if is_subagent:
+                        sub_iter += 1
+                        sub_totals.add(usage)
+                        if msg.tool_calls:
+                            console.print(
+                                f"    [magenta]\\[subagent step {sub_iter}][/magenta] "
+                                f"{len(msg.tool_calls)} tool call(s) {token_tag}"
+                            )
+                            for tc in msg.tool_calls:
+                                args_preview = escape(str(tc["args"]))
+                                if len(args_preview) > 120:
+                                    args_preview = args_preview[:120] + "..."
+                                console.print(f"      [magenta]-> {tc['name']}[/magenta]({args_preview})")
+                        else:
+                            console.print(f"    [magenta]\\[subagent step {sub_iter}] returned brief[/magenta] {token_tag}")
                     else:
-                        final_answer = msg.text or str(msg.content)
-                        console.print(f"[bold green]\\[iter {step_num}] final response[/bold green] {token_tag}")
+                        coord_iter += 1
+                        coord_totals.add(usage)
+                        if msg.tool_calls:
+                            console.print(
+                                f"[bold yellow]\\[iter {coord_iter}][/bold yellow] "
+                                f"{len(msg.tool_calls)} tool call(s) {token_tag}"
+                            )
+                            for tc in msg.tool_calls:
+                                args_preview = escape(str(tc["args"]))
+                                if len(args_preview) > 140:
+                                    args_preview = args_preview[:140] + "..."
+                                console.print(f"  [cyan]-> {tc['name']}[/cyan]({args_preview})")
+                        else:
+                            final_answer = msg.text or str(msg.content)
+                            console.print(f"[bold green]\\[iter {coord_iter}] final response[/bold green] {token_tag}")
 
                 elif isinstance(msg, ToolMessage):
-                    console.print(f"     [dim]<- {msg.name}:[/dim] {_format_tool_preview(msg)}")
+                    indent = "         " if is_subagent else "     "
+                    console.print(f"{indent}[dim]<- {msg.name}:[/dim] {_format_tool_preview(msg)}")
 
-    return final_answer, totals
+    return final_answer, coord_totals, sub_totals
+
+
+def _print_scratch_files(ram_files_dict: dict[str, Any]) -> None:
+    """Pretty-print the contents of `/scratch/` RAM whiteboard files when `--show-scratch` is passed."""
+    if not ram_files_dict:
+        console.print("[dim]No files stored in StateBackend RAM whiteboard.[/dim]")
+        return
+    for path, entry in sorted(ram_files_dict.items()):
+        lines = entry.get("content", []) if isinstance(entry, dict) else [str(entry)]
+        body = "\n".join(lines) if isinstance(lines, list) else str(lines)
+        console.print(Panel(body or "(empty)", title=f"[bold magenta]RAM Whiteboard: {escape(path)}[/bold magenta]"))
 
 
 @app.command()
@@ -158,7 +195,7 @@ def step1_demo(
     run_config: dict[str, Any] = {"configurable": {"thread_id": thread_id}}
 
     console.print(Panel(task, title=f"[bold cyan]Step 1 Task[/bold cyan] (thread={thread_id})"))
-    final_answer, totals = _stream_agent_trace(agent, task, run_config)
+    final_answer, totals, _ = _stream_agent_trace(agent, task, run_config)
 
     # Inspect final LangGraph thread state to prove /scratch/ lives in RAM state!
     snapshot = agent.get_state(run_config)
@@ -243,7 +280,7 @@ def step2_demo(
         run_config: dict[str, Any] = {"configurable": {"thread_id": thread_id}}
 
         console.print(Panel(task, title=f"[bold cyan]Step 2 Task[/bold cyan] (thread={thread_id})"))
-        final_answer, totals = _stream_agent_trace(agent, task, run_config)
+        final_answer, totals, _ = _stream_agent_trace(agent, task, run_config)
 
         saved_shots = [p.name for p in session.saved_screenshots]
         visited = list(session.visited_urls)
@@ -265,6 +302,100 @@ def step2_demo(
         "Total Tokens",
         f"in={totals.input_tokens} (cached={totals.cached_tokens}), "
         f"out={totals.output_tokens}, thinking={totals.reasoning_tokens}",
+    )
+    console.print(summary)
+
+
+@app.command("step3-demo")
+def step3_demo(
+    task: str = typer.Option(
+        (
+            "1. Plan with `write_todos`.\n"
+            "2. Delegate to `web-researcher` to find the latest PyPI version and description of "
+            "`deepagents` (Python) and save raw findings to `/scratch/deepagents_notes.md`.\n"
+            "3. Delegate to `browser-operator` to open `https://news.ycombinator.com`, capture a visual "
+            "proof screenshot saved as `step3_hn_proof.png`, and report the current #1 story title and points.\n"
+            "4. Read `/scratch/deepagents_notes.md`, combine both findings into a cited Markdown brief at "
+            "`/artifacts/step3_brief.md`, and reply with a concise 3-bullet summary."
+        ),
+        "--task",
+        "-t",
+        help="Task prompt for the Step 3 Two-Subagent Context Quarantine demo.",
+    ),
+    headed: bool = typer.Option(
+        False,
+        "--headed",
+        help="Open a visible Chromium window for `browser-operator`.",
+    ),
+    show_scratch: bool = typer.Option(
+        True,
+        "--show-scratch/--no-show-scratch",
+        help="Print the contents of `/scratch/` RAM whiteboard files after the run.",
+    ),
+) -> None:
+    """Step 3 Demo: Two Specialized Subagents (`web-researcher` + `browser-operator`), `AGENTS.md`, & Compaction."""
+    cfg = load_config()
+    coord_model = build_gemini_model(role="coordinator", config=cfg)
+    backend = build_hybrid_backend(cfg.artifacts_dir)
+    checkpointer = InMemorySaver()
+
+    mode_label = "headed" if headed else "headless"
+    console.print(f"[cyan][harness] Opening Chromium session for `browser-operator` ({mode_label})...[/cyan]")
+
+    with ComputerBrowserSession(
+        headless=not headed,
+        viewport_width=cfg.viewport_width,
+        viewport_height=cfg.viewport_height,
+        artifacts_dir=cfg.artifacts_dir,
+    ) as session:
+        subagents = build_subagents(session, config=cfg)
+        context_mw = build_context_middleware(coord_model, backend, project_root=cfg.project_root)
+
+        # Notice: tools=[] on the Main Coordinator! Search & Browser live strictly inside subagents.
+        agent = create_deep_agent(
+            model=coord_model,
+            tools=[],
+            subagents=subagents,
+            backend=backend,
+            middleware=context_mw,
+            checkpointer=checkpointer,
+        )
+
+        thread_id = f"step3-{uuid.uuid4().hex[:8]}"
+        run_config: dict[str, Any] = {"configurable": {"thread_id": thread_id}}
+
+        console.print(Panel(task, title=f"[bold cyan]Step 3 Multi-Agent Task[/bold cyan] (thread={thread_id})"))
+        final_answer, coord_tokens, sub_tokens = _stream_agent_trace(agent, task, run_config)
+
+        snapshot = agent.get_state(run_config)
+        ram_files_dict: dict[str, Any] = snapshot.values.get("files") or {}
+        saved_shots = [p.name for p in session.saved_screenshots]
+
+    console.print("[cyan][harness] Closed Chromium session cleanly.[/cyan]\n")
+
+    if show_scratch:
+        _print_scratch_files(ram_files_dict)
+
+    console.print(Panel(final_answer or "(no text reply)", title="[bold green]Coordinator Final Reply[/bold green]"))
+
+    disk_files = sorted(
+        p.name for p in cfg.artifacts_dir.iterdir() if p.is_file() and p.name != ".gitkeep"
+    )
+    summary = Table(title="Step 3 Proof: Subagent Context Quarantine & Shared `/scratch/`")
+    summary.add_column("Check", style="cyan")
+    summary.add_column("Observed", style="white")
+    summary.add_row("RAM Whiteboard files (`state['files']`)", ", ".join(sorted(ram_files_dict.keys())) or "(none)")
+    summary.add_row("Proof Screenshots saved", ", ".join(saved_shots) or "(none)")
+    summary.add_row("Real Disk files (`artifacts/`)", ", ".join(disk_files) or "(none)")
+    summary.add_row(
+        "Coordinator Tokens (clean context!)",
+        f"in={coord_tokens.input_tokens} (cached={coord_tokens.cached_tokens}), "
+        f"out={coord_tokens.output_tokens}, think={coord_tokens.reasoning_tokens}",
+    )
+    summary.add_row(
+        "Subagent Tokens (quarantined HTML + PNGs!)",
+        f"in={sub_tokens.input_tokens} (cached={sub_tokens.cached_tokens}), "
+        f"out={sub_tokens.output_tokens}, think={sub_tokens.reasoning_tokens}",
     )
     console.print(summary)
 

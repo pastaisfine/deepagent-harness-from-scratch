@@ -4,7 +4,7 @@ A domain-specific **Web Research & Hybrid Computer-Use Agent Harness** built in 
 
 See [PLAN.md](./PLAN.md) for the full architecture and step-by-step build guide.
 
-## Quickstart (Steps 1–2)
+## Quickstart (Steps 1–3)
 
 ```bash
 cd deepagent-harness
@@ -18,4 +18,7 @@ uv run harness step1-demo
 # Step 2: Hybrid Browser Computer-Use + Web Research
 uv run harness step2-demo            # headless Chromium
 uv run harness step2-demo --headed   # watch Chromium click live on your screen!
+
+# Step 3: Two Subagents (`web-researcher` + `browser-operator`), AGENTS.md & Compaction
+uv run harness step3-demo --headed   # prints live subagent steps + /scratch/ RAM notes!
 ```

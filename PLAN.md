@@ -127,7 +127,7 @@ We build and test one layer at a time so every concept clicks:
   - Build `ComputerBrowserSession` in **Hybrid mode** (multimodal screenshots + `click_at(x, y)`, `type_text`, `press_key`, `scroll` + fast DOM helpers `navigate`, `get_page_text`, `list_interactive_elements`).
   - Build zero-key `web_search` (`ddgs`) and `read_webpage_markdown` (`httpx` + `trafilatura`).
   - Test visual screenshot + coordinate clicking in terminal (`--headed` and headless).
-- [ ] **Step 3 — Context Engineering: Two Specialized Subagents & Compaction (`s5_subagents.py`, `AGENTS.md`)**
+- [x] **Step 3 — Context Engineering: Two Specialized Subagents & Compaction (`s5_subagents.py`, `AGENTS.md`)**
   - Add `web-researcher` (`thinking_level="low"`, stateless search/markdown reading) and `browser-operator` (`thinking_level="medium"`, stateful Playwright actions, quarantining heavy base64 screenshots out of main coordinator context).
   - Configure `SummarizationMiddleware` compaction thresholds.
 - [ ] **Step 4 — Guardrails & Terminal Human-in-the-Loop (`s6_guardrails.py`)**
