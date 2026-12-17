@@ -4,7 +4,7 @@ A domain-specific **Web Research & Hybrid Computer-Use Agent Harness** built in 
 
 See [PLAN.md](./PLAN.md) for the full architecture and step-by-step build guide.
 
-## Quickstart (Step 1)
+## Quickstart (Steps 1–2)
 
 ```bash
 cd deepagent-harness
@@ -12,5 +12,10 @@ cp .env.example .env
 # Add your GEMINI_API_KEY from Google AI Studio to .env
 
 uv sync
+uv run harness info
 uv run harness step1-demo
+
+# Step 2: Hybrid Browser Computer-Use + Web Research
+uv run harness step2-demo            # headless Chromium
+uv run harness step2-demo --headed   # watch Chromium click live on your screen!
 ```

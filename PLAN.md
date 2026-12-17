@@ -123,7 +123,7 @@ We build and test one layer at a time so every concept clicks:
   - Initialize `uv` project, `.env`, and `config.py`.
   - Connect `gemini-3.5-flash-lite` to a minimal `create_deep_agent` with `StateBackend` + `/artifacts/` `CompositeBackend`.
   - Run a first terminal test to watch `write_todos`, RAM files, and Gemini cached token stats.
-- [ ] **Step 2 — Domain Tools: Fast Web Research + Hybrid Browser Computer-Use (`s2_environment.py`, `s3_tools.py`)**
+- [x] **Step 2 — Domain Tools: Fast Web Research + Hybrid Browser Computer-Use (`s2_environment.py`, `s3_tools.py`)**
   - Build `ComputerBrowserSession` in **Hybrid mode** (multimodal screenshots + `click_at(x, y)`, `type_text`, `press_key`, `scroll` + fast DOM helpers `navigate`, `get_page_text`, `list_interactive_elements`).
   - Build zero-key `web_search` (`ddgs`) and `read_webpage_markdown` (`httpx` + `trafilatura`).
   - Test visual screenshot + coordinate clicking in terminal (`--headed` and headless).
