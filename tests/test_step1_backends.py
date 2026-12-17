@@ -9,22 +9,45 @@ from langchain_core.language_models.fake_chat_models import FakeMessagesListChat
 from langchain_core.messages import AIMessage
 from langgraph.checkpoint.memory import InMemorySaver
 
-from deepagent_harness.agent.s1_model import build_gemini_model, thinking_for_role
+from deepagent_harness.agent.s1_model import (
+    build_gemini_model,
+    model_for_role,
+    normalize_thinking_level,
+    thinking_for_role,
+)
 from deepagent_harness.agent.s4_backends import build_hybrid_backend
 from deepagent_harness.config import HarnessConfig
 
 
 def test_role_thinking_levels() -> None:
     cfg = HarnessConfig(gemini_api_key="test-key")
+    assert model_for_role("coordinator", cfg) == "gemini-3.5-flash-lite"
+    assert model_for_role("browser", cfg) == "gemini-3.5-flash-lite"
+    assert model_for_role("researcher", cfg) == "gemini-3.1-flash-lite"
+    assert cfg.all_models == ("gemini-3.5-flash-lite", "gemini-3.1-flash-lite")
+
     assert thinking_for_role("coordinator", cfg) == "medium"
     assert thinking_for_role("browser", cfg) == "medium"
-    assert thinking_for_role("researcher", cfg) == "low"
+    assert thinking_for_role("researcher", cfg) == "minimal"
 
-    model = build_gemini_model("coordinator", config=cfg)
-    assert model.model == "gemini-3.5-flash-lite"
-    assert model.reasoning_effort == "medium"
-    assert model.timeout == 45.0
-    assert model.max_retries == 2
+    # Model-specific thinking clamping prevents 400 INVALID_ARGUMENT errors:
+    assert normalize_thinking_level("gemini-4-hydrogen", "minimal") == "low"
+    assert normalize_thinking_level("gemini-3.8-flash", "minimal") == "low"
+    assert normalize_thinking_level("gemma-4-31b-it", "low") == "minimal"
+    assert normalize_thinking_level("gemma-4-31b-it", "medium") == "high"
+    assert normalize_thinking_level("gemini-3.5-flash-lite", "minimal") == "minimal"
+    assert normalize_thinking_level("gemini-3.1-flash-lite", "minimal") == "minimal"
+
+    coord_model = build_gemini_model("coordinator", config=cfg)
+    assert coord_model.model == "gemini-3.5-flash-lite"
+    assert coord_model.reasoning_effort == "medium"
+    assert coord_model.timeout == 45.0
+    assert coord_model.max_retries == 1
+
+    researcher_model = build_gemini_model("researcher", config=cfg)
+    assert researcher_model.model == "gemini-3.1-flash-lite"
+    assert researcher_model.reasoning_effort == "minimal"
+    assert researcher_model.timeout == 45.0
 
 
 def test_hybrid_backend_routes_scratch_to_ram_and_artifacts_to_disk(tmp_path: Path) -> None:

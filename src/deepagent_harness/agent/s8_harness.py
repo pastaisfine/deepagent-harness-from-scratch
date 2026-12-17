@@ -17,7 +17,7 @@ autonomous lifecycle:
 from __future__ import annotations
 
 import uuid
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -74,6 +74,7 @@ class HarnessRunResult:
     requests_used: int
     max_requests: int
     browser_closed_cleanly: bool
+    requests_by_model: dict[str, int] = field(default_factory=dict)
 
 
 def _format_tool_msg_preview(msg: ToolMessage) -> tuple[str, str, bool]:
@@ -151,26 +152,32 @@ def run_harness(
     tool_events: list[ToolTraceEvent] = []
     pending_args_by_call_id: dict[str, tuple[str, dict[str, Any], bool]] = {}
 
-    budget = SharedPipelineBudget(
+    budget = SharedPipelineBudget.from_config(
+        cfg,
         max_requests=effective_cap,
-        max_rpm=effective_rpm,
-        state_file=cfg.rpm_state_file,
-        max_rate_limit_retries=cfg.rate_limit_retries,
-        max_rate_limit_wait=cfg.rate_limit_max_wait,
-        on_rate_limit=(
+        max_rpm=max_rpm,
+        on_model_pace_wait=(
             None
             if quiet
-            else lambda wait_s, attempt, max_retries: ui.print(
-                f"  [bold yellow]\\[rate-limit] Gemini returned 429 — waiting {wait_s:.0f}s "
+            else lambda model, wait_s, used, rpm: ui.print(
+                f"  [dim yellow]\\[rpm-pacer:{escape(model)}] {used}/{rpm} calls in last 60s — "
+                f"cooling down {wait_s:.1f}s...[/dim yellow]"
+            )
+        ),
+        on_model_rate_limit=(
+            None
+            if quiet
+            else lambda model, wait_s, attempt, max_retries: ui.print(
+                f"  [bold yellow]\\[rate-limit:{escape(model)}] 429 — waiting {wait_s:.0f}s "
                 f"then retrying ({attempt}/{max_retries})...[/bold yellow]"
             )
         ),
-        on_pace_wait=(
+        on_transient_error=(
             None
             if quiet
-            else lambda wait_s, used, rpm: ui.print(
-                f"  [dim yellow]\\[rpm-pacer] {used}/{rpm} calls in last 60s — "
-                f"cooling down {wait_s:.1f}s to protect Gemini quota...[/dim yellow]"
+            else lambda model, wait_s, attempt, max_retries: ui.print(
+                f"  [bold yellow]\\[503-retry:{escape(model)}] transient server error — "
+                f"retrying in {wait_s:.0f}s ({attempt}/{max_retries})...[/bold yellow]"
             )
         ),
     )
@@ -183,9 +190,9 @@ def run_harness(
     mode_label = "headed" if headed else "headless"
     if not quiet:
         ui.print(
-            f"[cyan]\\[harness] Opening Chromium environment ({mode_label}, "
-            f"{cfg.viewport_width}x{cfg.viewport_height} | cap={effective_cap} reqs, "
-            f"pacer={effective_rpm} RPM, max_attempts={effective_attempts})...[/cyan]"
+            f"[cyan]\\[harness] Opening Chromium ({mode_label}, "
+            f"{cfg.viewport_width}x{cfg.viewport_height} | {escape(cfg.models_summary)} | "
+            f"cap={effective_cap} reqs, max_attempts={effective_attempts})...[/cyan]"
         )
 
     final_answer = ""
@@ -396,6 +403,7 @@ def run_harness(
         requests_used=budget.used_requests,
         max_requests=budget.max_requests,
         browser_closed_cleanly=closed_cleanly,
+        requests_by_model=dict(budget.used_by_model),
     )
 
 
@@ -427,7 +435,11 @@ def print_harness_result(
     table.add_column("Result", style="white")
     table.add_row("Deterministic Verify", status_str)
     table.add_row("Attempts Used", f"{result.attempts} / {result.max_attempts}")
-    table.add_row("Global Gemini Requests", f"{result.requests_used} / {result.max_requests}")
+    req_detail = f"{result.requests_used} / {result.max_requests}"
+    if result.requests_by_model:
+        breakdown = ", ".join(f"{m}: {n}" for m, n in sorted(result.requests_by_model.items()))
+        req_detail += f" ({breakdown})"
+    table.add_row("Global API Requests", req_detail)
     table.add_row("Browser Closed Cleanly", str(result.browser_closed_cleanly))
     table.add_row("Guardrail Blocks", str(len(result.violations)))
     table.add_row("RAM `/scratch/` Files", ", ".join(sorted(result.ram_files.keys())) or "(none)")

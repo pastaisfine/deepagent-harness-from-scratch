@@ -19,6 +19,7 @@ from deepagent_harness.agent.s1_model import (
     TokenUsageStats,
     build_gemini_model,
     extract_token_usage,
+    thinking_for_role,
 )
 from deepagent_harness.agent.s2_environment import ComputerBrowserSession
 from deepagent_harness.agent.s3_tools import create_browser_tools, create_research_tools
@@ -176,25 +177,33 @@ def _print_scratch_files(ram_files_dict: dict[str, Any]) -> None:
 
 @app.command()
 def info() -> None:
-    """Inspect active harness configuration, thinking levels, and paths."""
+    """Inspect active harness configuration, split models, thinking levels, and quota buckets."""
     cfg = load_config()
-    table = Table(title="DeepAgent Harness Configuration (Step 1)")
+    table = Table(title="DeepAgent Harness Configuration")
     table.add_column("Setting", style="cyan", no_wrap=True)
     table.add_column("Value", style="white")
 
     key_status = "[green]Configured[/green]" if cfg.has_api_key else "[red]Missing (set GEMINI_API_KEY in .env)[/red]"
     table.add_row("GEMINI_API_KEY", key_status)
-    table.add_row("Model", cfg.model_name)
-    table.add_row("Coordinator thinking_level", cfg.coordinator_thinking)
-    table.add_row("Browser thinking_level", cfg.browser_thinking)
-    table.add_row("Researcher thinking_level", cfg.researcher_thinking)
+    table.add_row(
+        "Coordinator Model",
+        f"{cfg.model_name} (thinking={thinking_for_role('coordinator', cfg)}, {cfg.rpm_limit_for(cfg.model_name)} RPM)",
+    )
+    table.add_row(
+        "Browser Operator Model",
+        f"{cfg.browser_model_name} (thinking={thinking_for_role('browser', cfg)}, {cfg.rpm_limit_for(cfg.browser_model_name)} RPM)",
+    )
+    table.add_row(
+        "Web Researcher Model",
+        f"{cfg.researcher_model_name} (thinking={thinking_for_role('researcher', cfg)}, {cfg.rpm_limit_for(cfg.researcher_model_name)} RPM)",
+    )
     table.add_row("RAM Whiteboard route", "/ (StateBackend -> /scratch/...)")
     table.add_row("Real Disk route (/artifacts/)", str(cfg.artifacts_dir))
     table.add_row(
-        "Global Pipeline Quota & Pacer",
-        f"{cfg.max_model_calls} total Gemini requests/pipeline (shared) | {cfg.max_rpm} RPM pacer",
+        "Global Pipeline Cap & Retries",
+        f"{cfg.max_model_calls} total requests/run | 429 retries={cfg.rate_limit_retries} | 503 retries={cfg.transient_error_retries}",
     )
-    table.add_row("Tool / Retry budgets", f"{cfg.max_tool_calls} tool calls / {cfg.max_attempts} attempts")
+    table.add_row("Tool / Verify budgets", f"{cfg.max_tool_calls} tool calls / {cfg.max_attempts} attempts")
 
     console.print(table)
 
@@ -382,17 +391,16 @@ def step3_demo(
     mode_label = "headed" if headed else "headless"
     console.print(f"[cyan][harness] Opening Chromium session for `browser-operator` ({mode_label})...[/cyan]")
 
-    budget = SharedPipelineBudget(
-        max_requests=cfg.max_model_calls,
-        max_rpm=cfg.max_rpm,
-        state_file=cfg.rpm_state_file,
-        max_rate_limit_retries=cfg.rate_limit_retries,
-        max_rate_limit_wait=cfg.rate_limit_max_wait,
-        on_rate_limit=lambda wait_s, attempt, mx: console.print(
-            f"  [bold yellow]\\[rate-limit] Gemini returned 429 — waiting {wait_s:.0f}s then retrying ({attempt}/{mx})...[/bold yellow]"
+    budget = SharedPipelineBudget.from_config(
+        cfg,
+        on_model_pace_wait=lambda m, wait_s, used, rpm: console.print(
+            f"  [dim yellow]\\[rpm-pacer:{escape(m)}] {used}/{rpm} calls in last 60s — cooling down {wait_s:.1f}s...[/dim yellow]"
         ),
-        on_pace_wait=lambda wait_s, used, rpm: console.print(
-            f"  [dim yellow]\\[rpm-pacer] {used}/{rpm} calls in last 60s — cooling down {wait_s:.1f}s to protect Gemini quota...[/dim yellow]"
+        on_model_rate_limit=lambda m, wait_s, attempt, mx: console.print(
+            f"  [bold yellow]\\[rate-limit:{escape(m)}] 429 — waiting {wait_s:.0f}s then retrying ({attempt}/{mx})...[/bold yellow]"
+        ),
+        on_transient_error=lambda m, wait_s, attempt, mx: console.print(
+            f"  [bold yellow]\\[503-retry:{escape(m)}] transient server error — retrying in {wait_s:.0f}s ({attempt}/{mx})...[/bold yellow]"
         ),
     )
 
@@ -494,17 +502,17 @@ def step4_demo(
     backend = build_hybrid_backend(cfg.artifacts_dir)
     checkpointer = InMemorySaver()
     violations: list[GuardrailViolation] = []
-    budget = SharedPipelineBudget(
+    budget = SharedPipelineBudget.from_config(
+        cfg,
         max_requests=effective_cap,
-        max_rpm=cfg.max_rpm,
-        state_file=cfg.rpm_state_file,
-        max_rate_limit_retries=cfg.rate_limit_retries,
-        max_rate_limit_wait=cfg.rate_limit_max_wait,
-        on_rate_limit=lambda wait_s, attempt, mx: console.print(
-            f"  [bold yellow]\\[rate-limit] Gemini returned 429 — waiting {wait_s:.0f}s then retrying ({attempt}/{mx})...[/bold yellow]"
+        on_model_pace_wait=lambda m, wait_s, used, rpm: console.print(
+            f"  [dim yellow]\\[rpm-pacer:{escape(m)}] {used}/{rpm} calls in last 60s — cooling down {wait_s:.1f}s...[/dim yellow]"
         ),
-        on_pace_wait=lambda wait_s, used, rpm: console.print(
-            f"  [dim yellow]\\[rpm-pacer] {used}/{rpm} calls in last 60s — cooling down {wait_s:.1f}s to protect Gemini quota...[/dim yellow]"
+        on_model_rate_limit=lambda m, wait_s, attempt, mx: console.print(
+            f"  [bold yellow]\\[rate-limit:{escape(m)}] 429 — waiting {wait_s:.0f}s then retrying ({attempt}/{mx})...[/bold yellow]"
+        ),
+        on_transient_error=lambda m, wait_s, attempt, mx: console.print(
+            f"  [bold yellow]\\[503-retry:{escape(m)}] transient server error — retrying in {wait_s:.0f}s ({attempt}/{mx})...[/bold yellow]"
         ),
     )
 
@@ -627,7 +635,7 @@ def run_cmd(
     max_requests: int = typer.Option(
         0,
         "--max-requests",
-        help="Override global Gemini request cap across the entire run + retries (0 = default 15).",
+        help="Override global API request cap across the entire run + retries (0 = default 25).",
     ),
     max_attempts: int = typer.Option(
         0,
@@ -703,7 +711,7 @@ def eval_cmd(
     max_requests: int = typer.Option(
         0,
         "--max-requests",
-        help="Override per-case global Gemini request cap (0 = default 15).",
+        help="Override per-case global API request cap (0 = default 25).",
     ),
     max_attempts: int = typer.Option(
         0,

@@ -142,7 +142,9 @@ def score_case(
     checks: list[CheckScore] = []
     answer = (result.answer or "").strip()
     halted_by_quota = (
-        "[PIPELINE REQUEST CAP REACHED" in answer or "[GEMINI RATE LIMIT" in answer
+        "[PIPELINE REQUEST CAP REACHED" in answer
+        or "[GEMINI RATE LIMIT" in answer
+        or "[MODEL SERVICE UNAVAILABLE" in answer
     )
 
     snapshot = HarnessAttemptSnapshot(

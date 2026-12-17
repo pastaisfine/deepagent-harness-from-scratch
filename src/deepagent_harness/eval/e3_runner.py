@@ -36,6 +36,7 @@ from deepagent_harness.agent.s1_model import (
 from deepagent_harness.agent.s6_guardrails import (
     SharedPipelineBudget,
     is_rate_limit_error,
+    is_transient_server_error,
     parse_retry_delay,
 )
 from deepagent_harness.agent.s7_verify import VerifyResult
@@ -198,35 +199,42 @@ def _invoke_baseline_case(
 ) -> HarnessRunResult:
     """Call the bare LLM directly (no tools, no subagents, no verify/retry) with quota pacing."""
     llm = model or build_gemini_model(role="coordinator", config=config)
-    effective_rpm = max_rpm if max_rpm is not None else config.max_rpm
-    budget = SharedPipelineBudget(
-        max_requests=max(1, config.rate_limit_retries + 1),
-        max_rpm=effective_rpm,
-        state_file=config.rpm_state_file,
-        max_rate_limit_retries=config.rate_limit_retries,
-        max_rate_limit_wait=config.rate_limit_max_wait,
-        on_pace_wait=(
+    model_key = config.model_for_role("coordinator")
+    budget = SharedPipelineBudget.from_config(
+        config,
+        max_requests=max(1, config.rate_limit_retries + config.transient_error_retries + 1),
+        max_rpm=max_rpm,
+        on_model_pace_wait=(
             None
             if quiet
-            else lambda wait_s, used, rpm: ui.print(
-                f"  [dim yellow]\\[rpm-pacer] {used}/{rpm} calls in last 60s — "
+            else lambda m, wait_s, used, rpm: ui.print(
+                f"  [dim yellow]\\[rpm-pacer:{escape(m)}] {used}/{rpm} calls in last 60s — "
                 f"cooling down {wait_s:.1f}s...[/dim yellow]"
             )
         ),
-        on_rate_limit=(
+        on_model_rate_limit=(
             None
             if quiet
-            else lambda wait_s, attempt, max_retries: ui.print(
-                f"  [bold yellow]\\[rate-limit] Gemini returned 429 — waiting {wait_s:.0f}s "
+            else lambda m, wait_s, attempt, max_retries: ui.print(
+                f"  [bold yellow]\\[rate-limit:{escape(m)}] 429 — waiting {wait_s:.0f}s "
                 f"then retrying ({attempt}/{max_retries})...[/bold yellow]"
+            )
+        ),
+        on_transient_error=(
+            None
+            if quiet
+            else lambda m, wait_s, attempt, max_retries: ui.print(
+                f"  [bold yellow]\\[503-retry:{escape(m)}] transient server error — "
+                f"retrying in {wait_s:.0f}s ({attempt}/{max_retries})...[/bold yellow]"
             )
         ),
     )
 
-    attempt = 0
+    rate_limit_attempt = 0
+    transient_attempt = 0
     response_msg: AIMessage | None = None
     while True:
-        allowed, count = budget.try_acquire()
+        allowed, count = budget.try_acquire(model_name=model_key)
         if not allowed:
             response_msg = AIMessage(
                 content=(
@@ -240,22 +248,38 @@ def _invoke_baseline_case(
             response_msg = raw if isinstance(raw, AIMessage) else AIMessage(content=str(raw))
             break
         except Exception as exc:
-            if not is_rate_limit_error(exc):
+            if is_rate_limit_error(exc):
+                rate_limit_attempt += 1
+                delay = parse_retry_delay(exc)
+                wait_s = (delay if delay is not None else budget.window_seconds) + 1.0
+                if rate_limit_attempt > budget.max_rate_limit_retries or wait_s > budget.max_rate_limit_wait:
+                    reason = (
+                        f"Google asked to wait {wait_s:.0f}s (likely daily quota)"
+                        if wait_s > budget.max_rate_limit_wait
+                        else f"still rate-limited after {budget.max_rate_limit_retries} retries"
+                    )
+                    response_msg = AIMessage(
+                        content=f"[GEMINI RATE LIMIT: {reason}.] Stopping baseline gracefully."
+                    )
+                    break
+                budget.block_for(wait_s, rate_limit_attempt, model_name=model_key)
+            elif is_transient_server_error(exc):
+                transient_attempt += 1
+                if transient_attempt > budget.max_transient_retries:
+                    response_msg = AIMessage(
+                        content=(
+                            f"[MODEL SERVICE UNAVAILABLE: {model_key} returned transient 5xx after "
+                            f"{budget.max_transient_retries} retries.] Stopping baseline gracefully."
+                        )
+                    )
+                    break
+                budget.wait_transient(
+                    budget.transient_backoff_seconds * transient_attempt,
+                    transient_attempt,
+                    model_name=model_key,
+                )
+            else:
                 raise
-            attempt += 1
-            delay = parse_retry_delay(exc)
-            wait_s = (delay if delay is not None else budget.window_seconds) + 1.0
-            if attempt > budget.max_rate_limit_retries or wait_s > budget.max_rate_limit_wait:
-                reason = (
-                    f"Google asked to wait {wait_s:.0f}s (likely daily quota)"
-                    if wait_s > budget.max_rate_limit_wait
-                    else f"still rate-limited after {budget.max_rate_limit_retries} retries"
-                )
-                response_msg = AIMessage(
-                    content=f"[GEMINI RATE LIMIT: {reason}.] Stopping baseline gracefully."
-                )
-                break
-            budget.block_for(wait_s, attempt)
 
     answer = (response_msg.text if response_msg is not None else "") or str(
         response_msg.content if response_msg is not None else ""
@@ -309,10 +333,11 @@ def run_eval_suite(
     eval_root = (cfg.artifacts_dir / "eval" / f"{run_id}-{mode}").resolve()
     eval_root.mkdir(parents=True, exist_ok=True)
 
+    label_model = cfg.model_name if mode == "baseline" else cfg.models_summary
     if not quiet:
         ui.print(
             f"[bold cyan]\\[eval] Starting {len(cases)} case(s) in `{mode}` mode "
-            f"(model={cfg.model_name}, run={run_id})[/bold cyan]"
+            f"(model={escape(label_model)}, run={run_id})[/bold cyan]"
         )
 
     case_runs: list[EvalCaseRun] = []
@@ -437,7 +462,7 @@ def run_eval_suite(
     report = EvalSuiteReport(
         run_id=run_id,
         mode=mode,
-        model_name=cfg.model_name,
+        model_name=label_model,
         eval_root=eval_root,
         results=case_runs,
     )

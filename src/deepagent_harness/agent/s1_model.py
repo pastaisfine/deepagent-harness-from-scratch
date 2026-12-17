@@ -33,39 +33,50 @@ class TokenUsageStats:
         self.reasoning_tokens += other.reasoning_tokens
 
 
+def model_for_role(role: AgentRole, config: HarnessConfig) -> str:
+    """Return the configured model ID for a specific agent role."""
+    return config.model_for_role(role)
+
+
+def normalize_thinking_level(model_name: str, level: ThinkingLevel) -> ThinkingLevel:
+    """Clamp `thinking_level` to values accepted by `model_name`.
+
+    - Gemma 4 (`gemma-4-*`) only accepts `"minimal"` (off) or `"high"` (on).
+    - Gemini 4 (`gemini-4-*`) and Gemini 3.6–3.8 Flash (`gemini-3.6-*`, `gemini-3.7-*`,
+      `gemini-3.8-*`) do NOT accept `"minimal"` (lowest valid level is `"low"`).
+    - Gemini 3.5 / 3.1 Flash-Lite support all four levels (`minimal`/`low`/`medium`/`high`).
+    """
+    m = model_name.strip().lower()
+    if m.startswith("gemma-4"):
+        return "minimal" if level in ("minimal", "low") else "high"
+    if m.startswith(("gemini-4-", "gemini-3.8-", "gemini-3.7-", "gemini-3.6-")) and level == "minimal":
+        return "low"
+    return level
+
+
 def thinking_for_role(role: AgentRole, config: HarnessConfig) -> ThinkingLevel:
-    """Return the configured Gemini thinking level for a specific agent role."""
+    """Return the configured (and model-valid) thinking level for a specific role."""
     if role == "coordinator":
-        return config.coordinator_thinking
-    if role == "browser":
-        return config.browser_thinking
-    return config.researcher_thinking
+        raw = config.coordinator_thinking
+    elif role == "browser":
+        raw = config.browser_thinking
+    else:
+        raw = config.researcher_thinking
+    return normalize_thinking_level(model_for_role(role, config), raw)
 
 
 def build_gemini_model(
     role: AgentRole = "coordinator",
     config: HarnessConfig | None = None,
-    timeout: float = 45.0,
-    max_retries: int = 2,
+    timeout: float | None = None,
+    max_retries: int = 1,
 ) -> ChatGoogleGenerativeAI:
-    """Create a `ChatGoogleGenerativeAI` instance for `gemini-3.5-flash-lite`.
+    """Create a `ChatGoogleGenerativeAI` instance for the role's configured model.
 
-    Why per-role `thinking_level` matters:
-    - `gemini-3.5-flash-lite` defaults to `minimal` thinking for raw speed.
-    - Giving the main coordinator and browser-operator `medium` thinking improves
-      multi-step planning (`write_todos`) and visual coordinate reasoning.
-    - Keeping `web-researcher` on `low` thinking makes text extraction fast and cheap.
-
-    Note on Sampling & Timeouts:
-    - Gemini 3.5 thinking models use fixed sampling defaults (custom `temperature`
-      is ignored with a warning, so we omit it).
-    - Always enforce explicit `timeout` + `max_retries` so a stalled HTTP socket
-      never freezes the harness loop silently.
-
-    Note on Prompt Caching:
-    - Unlike Claude's manual `cache_control: {"type": "ephemeral"}`, Gemini 3.5
-      performs Implicit Context Caching automatically whenever request prefixes
-      (system instructions + tool schemas + prior turns) match across turns.
+    Default Free-Tier split (two independent 15-RPM buckets, ~1s latency):
+    - `coordinator` & `browser-operator`: `gemini-3.5-flash-lite` (`thinking_level="medium"`)
+    - `web-researcher`: `gemini-3.1-flash-lite` (`thinking_level="minimal"`)
+    All 3 roles are independently configurable in `.env`.
     """
     cfg = config or load_config()
     if not cfg.has_api_key:
@@ -74,12 +85,15 @@ def build_gemini_model(
             "`deepagent-harness/` and set your Google AI Studio key."
         )
 
+    model_name = model_for_role(role, cfg)
     level = thinking_for_role(role, cfg)
+    is_heavy = model_name.lower().startswith(("gemma-4", "gemini-4-"))
+    effective_timeout = timeout if timeout is not None else (60.0 if is_heavy else 45.0)
     return ChatGoogleGenerativeAI(
-        model=cfg.model_name,
+        model=model_name,
         google_api_key=cfg.gemini_api_key,
         thinking_level=level,
-        timeout=timeout,
+        timeout=effective_timeout,
         max_retries=max_retries,
     )
 

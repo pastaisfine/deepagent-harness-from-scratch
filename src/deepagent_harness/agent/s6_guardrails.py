@@ -24,7 +24,7 @@ import threading
 import time
 from collections import deque
 from collections.abc import Iterator
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable
 from urllib.parse import urlparse
@@ -56,66 +56,150 @@ class GuardrailViolation:
     args: dict[str, Any]
 
 
+@dataclass
+class _ModelRpmBucket:
+    """Isolated per-model sliding-window RPM state & 429 cooldown."""
+
+    model_key: str
+    max_rpm: int
+    state_file: Path | None
+    lock: threading.Lock = field(default_factory=threading.Lock)
+    timestamps: deque[float] = field(default_factory=deque)
+    blocked_until: float = 0.0
+
+
 class SharedPipelineBudget:
-    """Thread-safe global Gemini request cap + sliding-window RPM pacer.
+    """Thread-safe global request cap + independent per-model RPM pacers.
 
-    Shared across the Main Coordinator AND all Subagents so a single pipeline
-    run NEVER exceeds `max_requests` (default 15) in total, and paces bursts to
-    stay under Google AI Studio Free Tier's 15 RPM quota.
-
-    Two quota protections on top of the per-run cap:
-      - `state_file`: the RPM window (call timestamps + any 429 cooldown) is
-        persisted to disk under an exclusive `flock`, so back-to-back runs and
-        parallel processes share ONE window — matching how Google counts
-        (per project, per model), not per Python process.
-      - `block_for()`: after a real 429, every caller waits out Google's
-        `retryDelay` before the next request fires.
+    Why per-model RPM buckets matter:
+      Google AI Studio enforces RPM per project + per model. When Coordinator
+      uses `gemini-3.5-flash-lite` and Subagents use `gemma-4-31b-it`, each
+      model gets its own RPM sliding window, its own `rpm-<model>.json` disk
+      state file, and its own 429 cooldown — while sharing ONE global run cap
+      (`max_requests`) so runaway loops still stop cleanly.
     """
 
     def __init__(
         self,
         *,
-        max_requests: int = 15,
+        max_requests: int = 25,
         max_rpm: int = 12,
         window_seconds: float = 60.0,
         state_file: Path | None = None,
+        model_rpm_limits: dict[str, int] | None = None,
+        model_state_files: dict[str, Path | None] | None = None,
         max_rate_limit_retries: int = 2,
         max_rate_limit_wait: float = 90.0,
+        max_transient_retries: int = 2,
+        transient_backoff_seconds: float = 5.0,
         clock: Callable[[], float] = time.time,
         sleeper: Callable[[float], None] = time.sleep,
         on_pace_wait: Callable[[float, int, int], None] | None = None,
+        on_model_pace_wait: Callable[[str, float, int, int], None] | None = None,
         on_rate_limit: Callable[[float, int, int], None] | None = None,
+        on_model_rate_limit: Callable[[str, float, int, int], None] | None = None,
+        on_transient_error: Callable[[str, float, int, int], None] | None = None,
     ) -> None:
         self.max_requests = max_requests
         self.max_rpm = max_rpm
         self.window_seconds = window_seconds
         self.state_file = Path(state_file).expanduser() if state_file else None
+        self._model_rpm_limits = dict(model_rpm_limits or {})
+        self._model_state_files = {
+            k: (Path(v).expanduser() if v is not None else None)
+            for k, v in (model_state_files or {}).items()
+        }
         self.max_rate_limit_retries = max_rate_limit_retries
         self.max_rate_limit_wait = max_rate_limit_wait
+        self.max_transient_retries = max_transient_retries
+        self.transient_backoff_seconds = transient_backoff_seconds
         self._clock = clock
         self._sleep = sleeper
         self._on_pace_wait = on_pace_wait
+        self._on_model_pace_wait = on_model_pace_wait
         self._on_rate_limit = on_rate_limit
+        self._on_model_rate_limit = on_model_rate_limit
+        self._on_transient_error = on_transient_error
 
         self._lock = threading.Lock()
         self.used_requests = 0
+        self.used_by_model: dict[str, int] = {}
         self.budget_exhausted_events = 0
         self.rate_limit_hits = 0
+        self.transient_error_hits = 0
         self.total_paced_seconds = 0.0
-        self._timestamps: deque[float] = deque()
-        self._blocked_until = 0.0
+        self._buckets: dict[str, _ModelRpmBucket] = {}
 
-    # --- shared on-disk window -------------------------------------------------
+    @classmethod
+    def from_config(
+        cls,
+        cfg: HarnessConfig,
+        *,
+        max_requests: int | None = None,
+        max_rpm: int | None = None,
+        on_model_pace_wait: Callable[[str, float, int, int], None] | None = None,
+        on_model_rate_limit: Callable[[str, float, int, int], None] | None = None,
+        on_transient_error: Callable[[str, float, int, int], None] | None = None,
+    ) -> SharedPipelineBudget:
+        """Build a per-model `SharedPipelineBudget` wired to each active model's RPM file."""
+        models = cfg.all_models
+        coord_model = cfg.model_name
+        coord_rpm = max_rpm if max_rpm is not None else cfg.max_rpm
+
+        model_rpm_limits = {
+            m: (max_rpm if max_rpm is not None else cfg.rpm_limit_for(m))
+            for m in models
+        }
+        model_state_files = {m: cfg.rpm_state_file_for(m) for m in models}
+
+        return cls(
+            max_requests=max_requests if (max_requests is not None and max_requests > 0) else cfg.max_model_calls,
+            max_rpm=coord_rpm,
+            state_file=cfg.rpm_state_file_for(coord_model),
+            model_rpm_limits=model_rpm_limits,
+            model_state_files=model_state_files,
+            max_rate_limit_retries=cfg.rate_limit_retries,
+            max_rate_limit_wait=cfg.rate_limit_max_wait,
+            max_transient_retries=cfg.transient_error_retries,
+            transient_backoff_seconds=cfg.transient_error_backoff,
+            on_model_pace_wait=on_model_pace_wait,
+            on_model_rate_limit=on_model_rate_limit,
+            on_transient_error=on_transient_error,
+        )
+
+    # --- per-model bucket & on-disk window -------------------------------------
+
+    def _get_bucket(self, model_name: str | None) -> _ModelRpmBucket:
+        key = (model_name or "").strip() or "_default"
+        with self._lock:
+            existing = self._buckets.get(key)
+            if existing is not None:
+                return existing
+
+            rpm_limit = self._model_rpm_limits.get(key, self.max_rpm)
+            if key in self._model_state_files:
+                sf = self._model_state_files[key]
+            elif key == "_default":
+                sf = self.state_file
+            elif self.state_file is not None:
+                slug = re.sub(r"[^A-Za-z0-9_.\-]+", "_", key).strip("_") or "default"
+                sf = self.state_file.parent / f"rpm-{slug}.json"
+            else:
+                sf = None
+
+            bucket = _ModelRpmBucket(model_key=key, max_rpm=rpm_limit, state_file=sf)
+            self._buckets[key] = bucket
+            return bucket
 
     @contextlib.contextmanager
-    def _shared_window(self) -> Iterator[None]:
-        """Load the RPM window from `state_file` (exclusive flock), yield, then save it."""
-        if self.state_file is None:
+    def _shared_window(self, bucket: _ModelRpmBucket) -> Iterator[None]:
+        """Load `bucket`'s RPM window from disk (exclusive flock), yield, then save it."""
+        if bucket.state_file is None:
             yield
             return
 
-        self.state_file.parent.mkdir(parents=True, exist_ok=True)
-        with open(self.state_file, "a+", encoding="utf-8") as fh:
+        bucket.state_file.parent.mkdir(parents=True, exist_ok=True)
+        with open(bucket.state_file, "a+", encoding="utf-8") as fh:
             fcntl.flock(fh, fcntl.LOCK_EX)
             try:
                 fh.seek(0)
@@ -124,70 +208,97 @@ class SharedPipelineBudget:
                     data = json.loads(raw) if raw else {}
                 except json.JSONDecodeError:
                     data = {}
-                self._timestamps = deque(sorted(float(t) for t in data.get("timestamps", [])))
-                self._blocked_until = max(self._blocked_until, float(data.get("blocked_until", 0.0)))
+                bucket.timestamps = deque(sorted(float(t) for t in data.get("timestamps", [])))
+                bucket.blocked_until = max(bucket.blocked_until, float(data.get("blocked_until", 0.0)))
 
                 yield
 
                 fh.seek(0)
                 fh.truncate()
                 json.dump(
-                    {"timestamps": list(self._timestamps), "blocked_until": self._blocked_until},
+                    {"timestamps": list(bucket.timestamps), "blocked_until": bucket.blocked_until},
                     fh,
                 )
                 fh.flush()
             finally:
                 fcntl.flock(fh, fcntl.LOCK_UN)
 
-    def _prune(self, now: float) -> None:
-        while self._timestamps and (now - self._timestamps[0]) >= self.window_seconds:
-            self._timestamps.popleft()
+    def _prune(self, bucket: _ModelRpmBucket, now: float) -> None:
+        while bucket.timestamps and (now - bucket.timestamps[0]) >= self.window_seconds:
+            bucket.timestamps.popleft()
 
     # --- public API --------------------------------------------------------------
 
-    def try_acquire(self) -> tuple[bool, int]:
-        """Atomically reserve 1 Gemini API call slot (pacing for RPM / 429 cooldown if needed).
+    def try_acquire(self, model_name: str | None = None) -> tuple[bool, int]:
+        """Atomically reserve 1 API call slot and pace ONLY `model_name`'s RPM bucket.
 
-        Returns `(allowed, request_number)`. If `allowed` is `False`, the global
-        pipeline cap (`max_requests`) has been reached and no API call should fire.
+        Returns `(allowed, total_request_number)`. If `allowed` is `False`, the
+        global pipeline cap (`max_requests`) has been reached and no API call fires.
         """
+        bucket = self._get_bucket(model_name)
+
+        # 1. Atomically reserve global slot without holding global lock across sleeps.
         with self._lock:
             if self.used_requests >= self.max_requests:
                 self.budget_exhausted_events += 1
                 return False, self.used_requests
+            self.used_requests += 1
+            count = self.used_requests
+            self.used_by_model[bucket.model_key] = self.used_by_model.get(bucket.model_key, 0) + 1
 
-            with self._shared_window():
-                # 1. Honour any active 429 cooldown (possibly set by another process).
-                cooldown = self._blocked_until - self._clock()
+        # 2. Pace ONLY this model's independent RPM window / 429 cooldown.
+        with bucket.lock:
+            with self._shared_window(bucket):
+                cooldown = bucket.blocked_until - self._clock()
                 if cooldown > 0:
                     self._sleep(cooldown)
-                    self.total_paced_seconds += cooldown
+                    with self._lock:
+                        self.total_paced_seconds += cooldown
 
-                # 2. Sliding-window RPM pacing.
-                if self.max_rpm > 0:
+                if bucket.max_rpm > 0:
                     now = self._clock()
-                    self._prune(now)
-                    if len(self._timestamps) >= self.max_rpm:
-                        wait_sec = self.window_seconds - (now - self._timestamps[0]) + 0.05
+                    self._prune(bucket, now)
+                    if len(bucket.timestamps) >= bucket.max_rpm:
+                        wait_sec = self.window_seconds - (now - bucket.timestamps[0]) + 0.05
                         if wait_sec > 0:
-                            if self._on_pace_wait is not None:
-                                self._on_pace_wait(wait_sec, len(self._timestamps), self.max_rpm)
+                            if self._on_model_pace_wait is not None:
+                                self._on_model_pace_wait(
+                                    bucket.model_key, wait_sec, len(bucket.timestamps), bucket.max_rpm
+                                )
+                            elif self._on_pace_wait is not None:
+                                self._on_pace_wait(wait_sec, len(bucket.timestamps), bucket.max_rpm)
                             self._sleep(wait_sec)
-                            self.total_paced_seconds += wait_sec
-                        self._prune(self._clock())
-                    self._timestamps.append(self._clock())
+                            with self._lock:
+                                self.total_paced_seconds += wait_sec
+                        self._prune(bucket, self._clock())
+                    bucket.timestamps.append(self._clock())
 
-            self.used_requests += 1
-            return True, self.used_requests
+        return True, count
 
-    def block_for(self, seconds: float, attempt: int) -> None:
-        """Record a real 429: every caller (this and other processes) waits `seconds`."""
+    def block_for(self, seconds: float, attempt: int, *, model_name: str | None = None) -> None:
+        """Record a real 429: callers on `model_name` wait `seconds` (other models stay unaffected!)."""
+        bucket = self._get_bucket(model_name)
         with self._lock:
             self.rate_limit_hits += 1
-            with self._shared_window():
-                self._blocked_until = max(self._blocked_until, self._clock() + seconds)
-        if self._on_rate_limit is not None:
+        with bucket.lock:
+            with self._shared_window(bucket):
+                bucket.blocked_until = max(bucket.blocked_until, self._clock() + seconds)
+        if self._on_model_rate_limit is not None:
+            self._on_model_rate_limit(bucket.model_key, seconds, attempt, self.max_rate_limit_retries)
+        elif self._on_rate_limit is not None:
             self._on_rate_limit(seconds, attempt, self.max_rate_limit_retries)
+
+    def wait_transient(self, seconds: float, attempt: int, *, model_name: str | None = None) -> None:
+        """Wait out a transient 503/5xx server hiccup before retrying."""
+        key = (model_name or "").strip() or "_default"
+        with self._lock:
+            self.transient_error_hits += 1
+        if self._on_transient_error is not None:
+            self._on_transient_error(key, seconds, attempt, self.max_transient_retries)
+        if seconds > 0:
+            self._sleep(seconds)
+            with self._lock:
+                self.total_paced_seconds += seconds
 
 
 _RETRY_DELAY_PATTERNS = (
@@ -197,7 +308,7 @@ _RETRY_DELAY_PATTERNS = (
 
 
 def is_rate_limit_error(exc: BaseException) -> bool:
-    """True if `exc` (or anything in its cause chain) is a Gemini 429 / RESOURCE_EXHAUSTED."""
+    """True if `exc` (or anything in its cause chain) is a 429 / RESOURCE_EXHAUSTED."""
     seen: set[int] = set()
     cur: BaseException | None = exc
     while cur is not None and id(cur) not in seen:
@@ -207,6 +318,36 @@ def is_rate_limit_error(exc: BaseException) -> bool:
         if "ratelimit" in name or "resourceexhausted" in name:
             return True
         if "RESOURCE_EXHAUSTED" in text or (getattr(cur, "code", None) == 429):
+            return True
+        cur = cur.__cause__ or cur.__context__
+    return False
+
+
+def is_transient_server_error(exc: BaseException) -> bool:
+    """True if `exc` (or its cause chain) is a transient 500/502/503/504 / UNAVAILABLE hiccup."""
+    if is_rate_limit_error(exc):
+        return False
+    seen: set[int] = set()
+    cur: BaseException | None = exc
+    while cur is not None and id(cur) not in seen:
+        seen.add(id(cur))
+        code = getattr(cur, "code", None)
+        if code in (500, 502, 503, 504):
+            return True
+        name = type(cur).__name__.lower()
+        text_lower = str(cur).lower()
+        if "servererror" in name or "serviceunavailable" in name:
+            return True
+        if any(
+            tok in text_lower
+            for tok in (
+                "503 unavailable",
+                "502 bad gateway",
+                "504 deadline",
+                "deadline_exceeded",
+                "experiencing high demand",
+            )
+        ):
             return True
         cur = cur.__cause__ or cur.__context__
     return False
@@ -227,49 +368,75 @@ def parse_retry_delay(exc: BaseException) -> float | None:
 class PipelineBudgetMiddleware(AgentMiddleware[Any, Any, Any]):
     """Enforces `SharedPipelineBudget` across Coordinator and Subagent model calls.
 
-    Also turns Gemini 429s into a wait-and-retry (honouring Google's `retryDelay`)
-    instead of a crash. If retries run out, or Google asks us to wait longer than
-    `max_rate_limit_wait` (usually the DAILY quota), the agent stops gracefully.
+    Also turns:
+      - 429 `RESOURCE_EXHAUSTED` into a per-model cooldown wait-and-retry
+      - 503 `UNAVAILABLE` transient server hiccups into a short backoff retry
+    If retries run out (or Google asks to wait longer than `max_rate_limit_wait`),
+    the agent stops gracefully instead of crashing the run.
     """
 
-    def __init__(self, budget: SharedPipelineBudget, *, agent_label: str = "agent") -> None:
+    def __init__(
+        self,
+        budget: SharedPipelineBudget,
+        *,
+        agent_label: str = "agent",
+        model_name: str | None = None,
+    ) -> None:
         super().__init__()
         self.budget = budget
         self.agent_label = agent_label
+        self.model_name = model_name
 
     def wrap_model_call(self, request: Any, handler: Callable[[Any], Any]) -> Any:
-        attempt = 0
+        rate_limit_attempt = 0
+        transient_attempt = 0
         while True:
-            allowed, count = self.budget.try_acquire()
+            allowed, count = self.budget.try_acquire(model_name=self.model_name)
             if not allowed:
                 return AIMessage(
                     content=(
                         f"[PIPELINE REQUEST CAP REACHED: {count}/{self.budget.max_requests} "
-                        f"total Gemini requests used across pipeline.] Stopping `{self.agent_label}` "
+                        f"total requests used across pipeline.] Stopping `{self.agent_label}` "
                         "gracefully so your API quota does not error."
                     )
                 )
             try:
                 return handler(request)
             except Exception as exc:
-                if not is_rate_limit_error(exc):
-                    raise
-                attempt += 1
-                delay = parse_retry_delay(exc)
-                wait_s = (delay if delay is not None else self.budget.window_seconds) + 1.0
-                if attempt > self.budget.max_rate_limit_retries or wait_s > self.budget.max_rate_limit_wait:
-                    reason = (
-                        f"Google asked to wait {wait_s:.0f}s (likely the daily quota)"
-                        if wait_s > self.budget.max_rate_limit_wait
-                        else f"still rate-limited after {self.budget.max_rate_limit_retries} retries"
-                    )
-                    return AIMessage(
-                        content=(
-                            f"[GEMINI RATE LIMIT: {reason}.] Stopping `{self.agent_label}` "
-                            "gracefully instead of crashing."
+                if is_rate_limit_error(exc):
+                    rate_limit_attempt += 1
+                    delay = parse_retry_delay(exc)
+                    wait_s = (delay if delay is not None else self.budget.window_seconds) + 1.0
+                    if (
+                        rate_limit_attempt > self.budget.max_rate_limit_retries
+                        or wait_s > self.budget.max_rate_limit_wait
+                    ):
+                        reason = (
+                            f"Google asked to wait {wait_s:.0f}s (likely the daily quota)"
+                            if wait_s > self.budget.max_rate_limit_wait
+                            else f"still rate-limited after {self.budget.max_rate_limit_retries} retries"
                         )
-                    )
-                self.budget.block_for(wait_s, attempt)
+                        return AIMessage(
+                            content=(
+                                f"[GEMINI RATE LIMIT: {reason}.] Stopping `{self.agent_label}` "
+                                "gracefully instead of crashing."
+                            )
+                        )
+                    self.budget.block_for(wait_s, rate_limit_attempt, model_name=self.model_name)
+                elif is_transient_server_error(exc):
+                    transient_attempt += 1
+                    if transient_attempt > self.budget.max_transient_retries:
+                        return AIMessage(
+                            content=(
+                                f"[MODEL SERVICE UNAVAILABLE: {self.model_name or 'model'} "
+                                f"returned transient 5xx after {self.budget.max_transient_retries} retries.] "
+                                f"Stopping `{self.agent_label}` gracefully."
+                            )
+                        )
+                    wait_s = self.budget.transient_backoff_seconds * transient_attempt
+                    self.budget.wait_transient(wait_s, transient_attempt, model_name=self.model_name)
+                else:
+                    raise
 
 
 def validate_url_safety(
@@ -431,7 +598,13 @@ def build_coordinator_guardrails(
     cfg = config or load_config()
     middlewares: list[AgentMiddleware[Any, Any, Any]] = []
     if pipeline_budget is not None:
-        middlewares.append(PipelineBudgetMiddleware(pipeline_budget, agent_label="coordinator"))
+        middlewares.append(
+            PipelineBudgetMiddleware(
+                pipeline_budget,
+                agent_label="coordinator",
+                model_name=cfg.model_for_role("coordinator"),
+            )
+        )
     middlewares.extend(
         [
             ModelCallLimitMiddleware(run_limit=cfg.max_model_calls, exit_behavior="end"),
@@ -459,7 +632,13 @@ def build_subagent_guardrails(
     cfg = config or load_config()
     middlewares: list[AgentMiddleware[Any, Any, Any]] = []
     if pipeline_budget is not None:
-        middlewares.append(PipelineBudgetMiddleware(pipeline_budget, agent_label=f"subagent:{role}"))
+        middlewares.append(
+            PipelineBudgetMiddleware(
+                pipeline_budget,
+                agent_label=f"subagent:{role}",
+                model_name=cfg.model_for_role(role),
+            )
+        )
     middlewares.extend(
         [
             ModelCallLimitMiddleware(run_limit=8, exit_behavior="end"),
@@ -475,7 +654,7 @@ def build_subagent_guardrails(
     )
     if role == "researcher":
         middlewares.append(
-            ToolCallLimitMiddleware(tool_name="web_search", run_limit=5, exit_behavior="continue")
+            ToolCallLimitMiddleware(tool_name="web_search", run_limit=3, exit_behavior="continue")
         )
     return middlewares
 

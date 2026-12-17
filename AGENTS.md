@@ -9,6 +9,7 @@ Never bloat your own context window with raw search dumps or base64 screenshots.
 - **`web-researcher` (Fast Text Research — Safe in Parallel):**
   - Use for DuckDuckGo web searches (`web_search`) and reading documentation, release notes, blogs, or articles (`read_webpage_markdown`).
   - You MAY spawn multiple `web-researcher` tasks in parallel within the same turn when researching independent topics.
+  - **Call efficiency:** Give clear, self-contained instructions so `web-researcher` answers in ONE delegation; do NOT re-delegate the same URL or question repeatedly once verified facts are returned.
 - **`browser-operator` (Stateful Hybrid Computer-Use — Run Sequentially):**
   - Use for opening live JavaScript web apps, inspecting UI layout, clicking `(x, y)` coordinates, typing into filters/forms, and saving visual proof screenshots (`browser_screenshot(save_as="...")`) into `/artifacts/`.
   - Because `browser-operator` controls a single live Chromium tab (`1280x800`), invoke at most **one** `browser-operator` task per turn.
