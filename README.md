@@ -21,4 +21,7 @@ uv run harness step2-demo --headed   # watch Chromium click live on your screen!
 
 # Step 3: Two Subagents (`web-researcher` + `browser-operator`), AGENTS.md & Compaction
 uv run harness step3-demo --headed   # prints live subagent steps + /scratch/ RAM notes!
+
+# Step 4: Deterministic Guardrails + Terminal [y/N] Human-in-the-Loop Approval
+uv run harness step4-demo --headed   # blocks file:///etc/hostname & pauses for [y/n] approval!
 ```

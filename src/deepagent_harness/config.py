@@ -29,8 +29,9 @@ class HarnessConfig(BaseModel):
     browser_thinking: ThinkingLevel = Field(default="medium")
     researcher_thinking: ThinkingLevel = Field(default="low")
 
-    # Guardrail & retry limits
+    # Guardrail, global pipeline request cap, RPM pacer & retry limits
     max_model_calls: int = Field(default=15, ge=1)
+    max_rpm: int = Field(default=12, ge=0)
     max_tool_calls: int = Field(default=20, ge=1)
     max_attempts: int = Field(default=2, ge=1)
 
@@ -64,6 +65,7 @@ def load_config() -> HarnessConfig:
         browser_thinking=_thinking("HARNESS_BROWSER_THINKING", "medium"),
         researcher_thinking=_thinking("HARNESS_RESEARCHER_THINKING", "low"),
         max_model_calls=int(os.getenv("HARNESS_MAX_MODEL_CALLS", "15")),
+        max_rpm=int(os.getenv("HARNESS_MAX_RPM", "12")),
         max_tool_calls=int(os.getenv("HARNESS_MAX_TOOL_CALLS", "20")),
         max_attempts=int(os.getenv("HARNESS_MAX_ATTEMPTS", "2")),
     )

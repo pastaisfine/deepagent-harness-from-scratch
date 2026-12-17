@@ -130,7 +130,7 @@ We build and test one layer at a time so every concept clicks:
 - [x] **Step 3 — Context Engineering: Two Specialized Subagents & Compaction (`s5_subagents.py`, `AGENTS.md`)**
   - Add `web-researcher` (`thinking_level="low"`, stateless search/markdown reading) and `browser-operator` (`thinking_level="medium"`, stateful Playwright actions, quarantining heavy base64 screenshots out of main coordinator context).
   - Configure `SummarizationMiddleware` compaction thresholds.
-- [ ] **Step 4 — Guardrails & Terminal Human-in-the-Loop (`s6_guardrails.py`)**
+- [x] **Step 4 — Guardrails & Terminal Human-in-the-Loop (`s6_guardrails.py`)**
   - Add `ModelCallLimitMiddleware`, `ToolCallLimitMiddleware`, and custom `DomainAndBoundsMiddleware` (`wrap_tool_call` blocking `file://`/private IPs & checking `1280x800` viewport bounds).
   - Wire `interrupt_on` on state-changing `browser_submit_or_confirm` with `InMemorySaver` so terminal `[y/N]` pauses and resumes cleanly (auto-bypassed in `eval`).
 - [ ] **Step 5 — Outer Harness Lifecycle, Verification & In-Thread Retry (`s7_verify.py`, `s8_harness.py`, `cli.py`)**

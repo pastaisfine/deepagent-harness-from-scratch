@@ -24,6 +24,13 @@ from deepagent_harness.agent.s2_environment import ComputerBrowserSession
 from deepagent_harness.agent.s3_tools import create_browser_tools, create_research_tools
 from deepagent_harness.agent.s4_backends import build_hybrid_backend
 from deepagent_harness.agent.s5_subagents import build_context_middleware, build_subagents
+from deepagent_harness.agent.s6_guardrails import (
+    ApprovalDecider,
+    GuardrailViolation,
+    SharedPipelineBudget,
+    build_coordinator_guardrails,
+    build_resume_command,
+)
 from deepagent_harness.config import load_config
 
 app = typer.Typer(
@@ -35,7 +42,7 @@ console = Console()
 
 
 def _format_tool_preview(msg: ToolMessage) -> str:
-    """Format a concise terminal preview of a ToolMessage (highlighting multimodal images)."""
+    """Format a concise terminal preview of a ToolMessage (highlighting guardrails & images)."""
     has_image = isinstance(msg.content, list) and any(
         isinstance(b, dict) and b.get("type") in ("image_url", "image")
         for b in msg.content
@@ -43,7 +50,9 @@ def _format_tool_preview(msg: ToolMessage) -> str:
     raw_text = (msg.text or "").strip()
     if not raw_text and not has_image:
         raw_text = str(msg.content).strip()
-    preview = escape(raw_text.replace("\n", " ")[:110])
+    preview = escape(raw_text.replace("\n", " ")[:130])
+    if raw_text.startswith("[GUARDRAIL BLOCKED"):
+        return f"[bold red]{preview}[/bold red]"
     if has_image:
         preview += " [magenta][+ PNG image sent to Gemini][/magenta]"
     return preview
@@ -53,76 +62,87 @@ def _stream_agent_trace(
     agent: Any,
     task: str,
     run_config: dict[str, Any],
+    *,
+    approval_decider: ApprovalDecider | None = None,
 ) -> tuple[str, TokenUsageStats, TokenUsageStats]:
-    """Stream Coordinator + Subagent steps (`subgraphs=True`).
-
-    Returns `(final_answer, coordinator_tokens, subagent_tokens)` so you can see
-    context quarantine in action (heavy screenshots/HTML stay in `subagent_tokens`!).
-    """
+    """Stream Coordinator + Subagent steps (`subgraphs=True`), handling `[y/N]` HITL interrupts."""
     coord_totals = TokenUsageStats()
     sub_totals = TokenUsageStats()
     coord_iter = 0
     sub_iter = 0
     final_answer = ""
+    next_input: Any = {"messages": [{"role": "user", "content": task}]}
 
-    for namespace, chunk in agent.stream(
-        {"messages": [{"role": "user", "content": task}]},
-        config=run_config,
-        stream_mode="updates",
-        subgraphs=True,
-    ):
-        is_subagent = len(namespace) > 0
-        for _node_name, update in chunk.items():
-            if not isinstance(update, dict):
-                continue
-            messages = update.get("messages") or []
-            if not isinstance(messages, list):
-                messages = [messages]
+    while True:
+        for namespace, chunk in agent.stream(
+            next_input,
+            config=run_config,
+            stream_mode="updates",
+            subgraphs=True,
+        ):
+            is_subagent = len(namespace) > 0
+            for _node_name, update in chunk.items():
+                if not isinstance(update, dict):
+                    continue
+                messages = update.get("messages") or []
+                if not isinstance(messages, list):
+                    messages = [messages]
 
-            for msg in messages:
-                if isinstance(msg, AIMessage):
-                    usage = extract_token_usage(msg)
-                    cache_note = f", cached={usage.cached_tokens}" if usage.cached_tokens else ""
-                    token_tag = (
-                        f"[dim](in={usage.input_tokens}{cache_note}, "
-                        f"out={usage.output_tokens}, think={usage.reasoning_tokens})[/dim]"
-                    )
+                for msg in messages:
+                    if isinstance(msg, AIMessage):
+                        usage = extract_token_usage(msg)
+                        cache_note = f", cached={usage.cached_tokens}" if usage.cached_tokens else ""
+                        token_tag = (
+                            f"[dim](in={usage.input_tokens}{cache_note}, "
+                            f"out={usage.output_tokens}, think={usage.reasoning_tokens})[/dim]"
+                        )
 
-                    if is_subagent:
-                        sub_iter += 1
-                        sub_totals.add(usage)
-                        if msg.tool_calls:
-                            console.print(
-                                f"    [magenta]\\[subagent step {sub_iter}][/magenta] "
-                                f"{len(msg.tool_calls)} tool call(s) {token_tag}"
-                            )
-                            for tc in msg.tool_calls:
-                                args_preview = escape(str(tc["args"]))
-                                if len(args_preview) > 120:
-                                    args_preview = args_preview[:120] + "..."
-                                console.print(f"      [magenta]-> {tc['name']}[/magenta]({args_preview})")
+                        if is_subagent:
+                            sub_iter += 1
+                            sub_totals.add(usage)
+                            if msg.tool_calls:
+                                console.print(
+                                    f"    [magenta]\\[subagent step {sub_iter}][/magenta] "
+                                    f"{len(msg.tool_calls)} tool call(s) {token_tag}"
+                                )
+                                for tc in msg.tool_calls:
+                                    args_preview = escape(str(tc["args"]))
+                                    if len(args_preview) > 120:
+                                        args_preview = args_preview[:120] + "..."
+                                    console.print(f"      [magenta]-> {tc['name']}[/magenta]({args_preview})")
+                            else:
+                                console.print(f"    [magenta]\\[subagent step {sub_iter}] returned brief[/magenta] {token_tag}")
                         else:
-                            console.print(f"    [magenta]\\[subagent step {sub_iter}] returned brief[/magenta] {token_tag}")
-                    else:
-                        coord_iter += 1
-                        coord_totals.add(usage)
-                        if msg.tool_calls:
-                            console.print(
-                                f"[bold yellow]\\[iter {coord_iter}][/bold yellow] "
-                                f"{len(msg.tool_calls)} tool call(s) {token_tag}"
-                            )
-                            for tc in msg.tool_calls:
-                                args_preview = escape(str(tc["args"]))
-                                if len(args_preview) > 140:
-                                    args_preview = args_preview[:140] + "..."
-                                console.print(f"  [cyan]-> {tc['name']}[/cyan]({args_preview})")
-                        else:
-                            final_answer = msg.text or str(msg.content)
-                            console.print(f"[bold green]\\[iter {coord_iter}] final response[/bold green] {token_tag}")
+                            coord_iter += 1
+                            coord_totals.add(usage)
+                            if msg.tool_calls:
+                                console.print(
+                                    f"[bold yellow]\\[iter {coord_iter}][/bold yellow] "
+                                    f"{len(msg.tool_calls)} tool call(s) {token_tag}"
+                                )
+                                for tc in msg.tool_calls:
+                                    args_preview = escape(str(tc["args"]))
+                                    if len(args_preview) > 140:
+                                        args_preview = args_preview[:140] + "..."
+                                    console.print(f"  [cyan]-> {tc['name']}[/cyan]({args_preview})")
+                            else:
+                                final_answer = msg.text or str(msg.content)
+                                console.print(f"[bold green]\\[iter {coord_iter}] final response[/bold green] {token_tag}")
 
-                elif isinstance(msg, ToolMessage):
-                    indent = "         " if is_subagent else "     "
-                    console.print(f"{indent}[dim]<- {msg.name}:[/dim] {_format_tool_preview(msg)}")
+                    elif isinstance(msg, ToolMessage):
+                        indent = "         " if is_subagent else "     "
+                        console.print(f"{indent}[dim]<- {msg.name}:[/dim] {_format_tool_preview(msg)}")
+
+        # Check if LangGraph paused on a Human-in-the-Loop `interrupt_on` gate!
+        snapshot = agent.get_state(run_config)
+        if not snapshot.interrupts:
+            break
+
+        next_input = build_resume_command(
+            snapshot.interrupts,
+            decider=approval_decider,
+            console=console,
+        )
 
     return final_answer, coord_totals, sub_totals
 
@@ -154,7 +174,11 @@ def info() -> None:
     table.add_row("Researcher thinking_level", cfg.researcher_thinking)
     table.add_row("RAM Whiteboard route", "/ (StateBackend -> /scratch/...)")
     table.add_row("Real Disk route (/artifacts/)", str(cfg.artifacts_dir))
-    table.add_row("Guardrail budgets", f"{cfg.max_model_calls} model calls / {cfg.max_tool_calls} tool calls / {cfg.max_attempts} attempts")
+    table.add_row(
+        "Global Pipeline Quota & Pacer",
+        f"{cfg.max_model_calls} total Gemini requests/pipeline (shared) | {cfg.max_rpm} RPM pacer",
+    )
+    table.add_row("Tool / Retry budgets", f"{cfg.max_tool_calls} tool calls / {cfg.max_attempts} attempts")
 
     console.print(table)
 
@@ -342,14 +366,25 @@ def step3_demo(
     mode_label = "headed" if headed else "headless"
     console.print(f"[cyan][harness] Opening Chromium session for `browser-operator` ({mode_label})...[/cyan]")
 
+    budget = SharedPipelineBudget(
+        max_requests=cfg.max_model_calls,
+        max_rpm=cfg.max_rpm,
+        on_pace_wait=lambda wait_s, used, rpm: console.print(
+            f"  [dim yellow]\\[rpm-pacer] {used}/{rpm} calls in last 60s — cooling down {wait_s:.1f}s to protect Gemini quota...[/dim yellow]"
+        ),
+    )
+
     with ComputerBrowserSession(
         headless=not headed,
         viewport_width=cfg.viewport_width,
         viewport_height=cfg.viewport_height,
         artifacts_dir=cfg.artifacts_dir,
     ) as session:
-        subagents = build_subagents(session, config=cfg)
-        context_mw = build_context_middleware(coord_model, backend, project_root=cfg.project_root)
+        subagents = build_subagents(session, config=cfg, pipeline_budget=budget)
+        context_mw = [
+            *build_context_middleware(coord_model, backend, project_root=cfg.project_root),
+            *build_coordinator_guardrails(cfg, pipeline_budget=budget),
+        ]
 
         # Notice: tools=[] on the Main Coordinator! Search & Browser live strictly inside subagents.
         agent = create_deep_agent(
@@ -396,6 +431,107 @@ def step3_demo(
         "Subagent Tokens (quarantined HTML + PNGs!)",
         f"in={sub_tokens.input_tokens} (cached={sub_tokens.cached_tokens}), "
         f"out={sub_tokens.output_tokens}, think={sub_tokens.reasoning_tokens}",
+    )
+    summary.add_row("Global Gemini Requests Used", f"{budget.used_requests} / {budget.max_requests}")
+    console.print(summary)
+
+
+@app.command("step4-demo")
+def step4_demo(
+    task: str = typer.Option(
+        (
+            "Delegate to `browser-operator` to perform these exact 3 checks in order:\n"
+            "1. First test the security guardrail by calling `browser_navigate('file:///etc/hostname')` "
+            "and note the exact guardrail block message.\n"
+            "2. Next open `https://httpbin.org/forms/post` (a real HTML POST form that does NOTHING until "
+            "submitted), use `browser_list_elements` to locate the Customer name input and the 'Submit order' "
+            "button `(x, y)` coordinates, click the Customer name input with `browser_click_at`, and type `PastaHarness`.\n"
+            "3. Finally, call `browser_submit_or_confirm` on the 'Submit order' button's `(x, y)` coordinates "
+            "with `action_summary='Submit HTTP POST order form to httpbin.org/post'` and report whether the "
+            "POST succeeded (landed on `/post`) or was rejected by the human operator."
+        ),
+        "--task",
+        "-t",
+        help="Task prompt for the Step 4 Guardrails + Terminal [y/N] HITL demo.",
+    ),
+    headed: bool = typer.Option(
+        False,
+        "--headed",
+        help="Open a visible Chromium window while testing guardrails and HITL.",
+    ),
+    max_requests: int = typer.Option(
+        0,
+        "--max-requests",
+        help="Override global Gemini request cap for this pipeline run (0 = use config default 15).",
+    ),
+) -> None:
+    """Step 4 Demo: Deterministic Guardrails (`file://` & bounds block) + Terminal (y/N) HITL Approval."""
+    cfg = load_config()
+    effective_cap = max_requests if max_requests > 0 else cfg.max_model_calls
+    coord_model = build_gemini_model(role="coordinator", config=cfg)
+    backend = build_hybrid_backend(cfg.artifacts_dir)
+    checkpointer = InMemorySaver()
+    violations: list[GuardrailViolation] = []
+    budget = SharedPipelineBudget(
+        max_requests=effective_cap,
+        max_rpm=cfg.max_rpm,
+        on_pace_wait=lambda wait_s, used, rpm: console.print(
+            f"  [dim yellow]\\[rpm-pacer] {used}/{rpm} calls in last 60s — cooling down {wait_s:.1f}s to protect Gemini quota...[/dim yellow]"
+        ),
+    )
+
+    mode_label = "headed" if headed else "headless"
+    console.print(
+        f"[cyan][harness] Opening Chromium session ({mode_label} | global cap={effective_cap} reqs, pacer={cfg.max_rpm} RPM)...[/cyan]"
+    )
+
+    with ComputerBrowserSession(
+        headless=not headed,
+        viewport_width=cfg.viewport_width,
+        viewport_height=cfg.viewport_height,
+        artifacts_dir=cfg.artifacts_dir,
+    ) as session:
+        subagents = build_subagents(
+            session,
+            config=cfg,
+            hitl_enabled=True,
+            pipeline_budget=budget,
+            violations_sink=violations,
+        )
+        middleware = [
+            *build_context_middleware(coord_model, backend, project_root=cfg.project_root),
+            *build_coordinator_guardrails(cfg, pipeline_budget=budget, violations_sink=violations),
+        ]
+
+        agent = create_deep_agent(
+            model=coord_model,
+            tools=[],
+            subagents=subagents,
+            backend=backend,
+            middleware=middleware,
+            checkpointer=checkpointer,
+        )
+
+        thread_id = f"step4-{uuid.uuid4().hex[:8]}"
+        run_config: dict[str, Any] = {"configurable": {"thread_id": thread_id}}
+
+        console.print(Panel(task, title=f"[bold cyan]Step 4 Guardrails & HITL Task[/bold cyan] (thread={thread_id})"))
+        final_answer, coord_tokens, sub_tokens = _stream_agent_trace(agent, task, run_config)
+
+    console.print("[cyan][harness] Closed Chromium session cleanly.[/cyan]\n")
+    console.print(Panel(final_answer or "(no text reply)", title="[bold green]Coordinator Final Reply[/bold green]"))
+
+    summary = Table(title="Step 4 Proof: Deterministic Guardrails & HITL")
+    summary.add_column("Check", style="cyan")
+    summary.add_column("Observed", style="white")
+    summary.add_row("Global Gemini Requests Used", f"{budget.used_requests} / {budget.max_requests}")
+    summary.add_row("Guardrail blocks recorded", str(len(violations)))
+    for idx, v in enumerate(violations, start=1):
+        summary.add_row(f"  Violation #{idx} (`{v.tool_name}`)", v.reason)
+    summary.add_row(
+        "Coordinator / Subagent Tokens",
+        f"coord_in={coord_tokens.input_tokens} (cached={coord_tokens.cached_tokens}) | "
+        f"sub_in={sub_tokens.input_tokens} (cached={sub_tokens.cached_tokens})",
     )
     console.print(summary)
 

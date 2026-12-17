@@ -29,6 +29,11 @@ from langchain_core.language_models.chat_models import BaseChatModel
 from deepagent_harness.agent.s1_model import build_gemini_model
 from deepagent_harness.agent.s2_environment import ComputerBrowserSession
 from deepagent_harness.agent.s3_tools import create_browser_tools, create_research_tools
+from deepagent_harness.agent.s6_guardrails import (
+    GuardrailViolation,
+    SharedPipelineBudget,
+    build_subagent_guardrails,
+)
 from deepagent_harness.config import PROJECT_ROOT, HarnessConfig, load_config
 
 
@@ -37,6 +42,10 @@ def build_subagents(
     config: HarnessConfig | None = None,
     *,
     hitl_enabled: bool = False,
+    pipeline_budget: SharedPipelineBudget | None = None,
+    allow_data_urls: bool = False,
+    blocked_domains: set[str] | None = None,
+    violations_sink: list[GuardrailViolation] | None = None,
     researcher_model: BaseChatModel | None = None,
     browser_model: BaseChatModel | None = None,
 ) -> list[SubAgent]:
@@ -63,6 +72,14 @@ def build_subagents(
         ),
         "model": r_model,
         "tools": create_research_tools(),
+        "middleware": build_subagent_guardrails(
+            "researcher",
+            cfg,
+            pipeline_budget=pipeline_budget,
+            allow_data_urls=allow_data_urls,
+            blocked_domains=blocked_domains,
+            violations_sink=violations_sink,
+        ),
         "system_prompt": (
             "You are `web-researcher`, a fast technical research subagent.\n"
             "- Use `web_search` to discover authoritative URLs and `read_webpage_markdown` "
@@ -84,6 +101,14 @@ def build_subagents(
         ),
         "model": b_model,
         "tools": create_browser_tools(session),
+        "middleware": build_subagent_guardrails(
+            "browser",
+            cfg,
+            pipeline_budget=pipeline_budget,
+            allow_data_urls=allow_data_urls,
+            blocked_domains=blocked_domains,
+            violations_sink=violations_sink,
+        ),
         "system_prompt": (
             "You are `browser-operator`, a Hybrid Computer-Use subagent controlling a "
             f"`{cfg.viewport_width}x{cfg.viewport_height}` Chromium browser.\n"
