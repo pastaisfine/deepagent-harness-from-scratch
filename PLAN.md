@@ -133,7 +133,7 @@ We build and test one layer at a time so every concept clicks:
 - [x] **Step 4 — Guardrails & Terminal Human-in-the-Loop (`s6_guardrails.py`)**
   - Add `ModelCallLimitMiddleware`, `ToolCallLimitMiddleware`, and custom `DomainAndBoundsMiddleware` (`wrap_tool_call` blocking `file://`/private IPs & checking `1280x800` viewport bounds).
   - Wire `interrupt_on` on state-changing `browser_submit_or_confirm` with `InMemorySaver` so terminal `[y/N]` pauses and resumes cleanly (auto-bypassed in `eval`).
-- [ ] **Step 5 — Outer Harness Lifecycle, Verification & In-Thread Retry (`s7_verify.py`, `s8_harness.py`, `cli.py`)**
+- [x] **Step 5 — Outer Harness Lifecycle, Verification & In-Thread Retry (`s7_verify.py`, `s8_harness.py`, `cli.py`)**
   - Assemble single-shot `run_harness()` lifecycle (`try / finally` browser teardown, Rich iteration & token/cache trace, post-run deterministic `verify`, and **in-thread feedback retry** `max_attempts=2` preserving `/scratch/` notes).
   - Run Demo 1 & Demo 2 end-to-end.
 - [ ] **Step 6 — The `eval/` Benchmark Suite (`e1_dataset.py`, `e2_scorers.py`, `e3_runner.py`, `tests/`)**

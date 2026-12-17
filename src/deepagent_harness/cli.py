@@ -31,6 +31,16 @@ from deepagent_harness.agent.s6_guardrails import (
     build_coordinator_guardrails,
     build_resume_command,
 )
+from deepagent_harness.agent.s7_verify import (
+    combine_verifiers,
+    require_artifact_file,
+    require_citations,
+    require_live_grounding,
+    require_non_empty_answer,
+    require_png_screenshot,
+    require_regex_match,
+)
+from deepagent_harness.agent.s8_harness import print_harness_result, run_harness
 from deepagent_harness.config import load_config
 
 app = typer.Typer(
@@ -534,6 +544,106 @@ def step4_demo(
         f"sub_in={sub_tokens.input_tokens} (cached={sub_tokens.cached_tokens})",
     )
     console.print(summary)
+
+
+_PRESET_DEMOS: dict[str, tuple[str, Any]] = {
+    "hn": (
+        (
+            "Delegate to `browser-operator` to open `https://news.ycombinator.com`, save a visual "
+            "proof screenshot to `demo1_hn_top.png`, and read the exact title, URL, and current point "
+            "score (e.g. '142 points') of the #1 story right now. Write a short verified note to "
+            "`/artifacts/demo1_hn.md` (including the https:// link and exact point score) and reply "
+            "with the #1 story title and points."
+        ),
+        combine_verifiers(
+            require_non_empty_answer(),
+            require_live_grounding(),
+            require_png_screenshot("demo1_hn_top.png"),
+            require_artifact_file("demo1_hn.md"),
+            require_regex_match(r"\b\d+\s+points?\b", "numeric point score (e.g. '123 points')"),
+        ),
+    ),
+    "compare": (
+        (
+            "Compare two Python AI agent libraries: `deepagents` (LangGraph Deep Agents) and `pydantic-ai`.\n"
+            "1. Use `web-researcher` to gather key features and official PyPI/docs URLs for both, saving "
+            "intermediate notes in `/scratch/`.\n"
+            "2. Use `browser-operator` to open `https://pypi.org/project/deepagents/` and capture a visual "
+            "proof screenshot saved as `demo2_deepagents_pypi.png`.\n"
+            "3. Synthesize a concise comparison report with `https://` source citations into `/artifacts/demo2_comparison.md` "
+            "and reply with a 3-bullet executive summary."
+        ),
+        combine_verifiers(
+            require_non_empty_answer(),
+            require_live_grounding(),
+            require_png_screenshot("demo2_deepagents_pypi.png"),
+            require_artifact_file("demo2_comparison.md", required_substrings=("deepagents", "pydantic")),
+            require_citations(min_urls=2, check_artifact="demo2_comparison.md"),
+        ),
+    ),
+}
+
+
+@app.command("run")
+def run_cmd(
+    task: str = typer.Argument(
+        "",
+        help="Open-ended research / computer-use task (or omit when using --demo).",
+    ),
+    demo: str = typer.Option(
+        "",
+        "--demo",
+        "-d",
+        help="Run a built-in verified flagship demo: 'hn' (Demo 1) or 'compare' (Demo 2).",
+    ),
+    headed: bool = typer.Option(
+        False,
+        "--headed",
+        help="Open a visible Chromium window so you can watch `browser-operator` live.",
+    ),
+    show_scratch: bool = typer.Option(
+        False,
+        "--show-scratch",
+        help="Print `/scratch/` RAM whiteboard files before the final scorecard.",
+    ),
+    max_requests: int = typer.Option(
+        0,
+        "--max-requests",
+        help="Override global Gemini request cap across the entire run + retries (0 = default 15).",
+    ),
+    max_attempts: int = typer.Option(
+        0,
+        "--max-attempts",
+        help="Override max verification attempts (0 = default 2).",
+    ),
+    no_hitl: bool = typer.Option(
+        False,
+        "--no-hitl",
+        help="Disable interactive terminal (y/N) approval prompts.",
+    ),
+) -> None:
+    """Primary Command (Step 5): Run any task through the full DeepAgent Harness + Verify + Retry loop."""
+    verifier = None
+    chosen_task = task.strip()
+
+    if demo:
+        key = demo.strip().lower()
+        if key not in _PRESET_DEMOS:
+            raise typer.BadParameter(f"Unknown --demo '{demo}'. Choose from: {', '.join(_PRESET_DEMOS)}")
+        chosen_task, verifier = _PRESET_DEMOS[key]
+    elif not chosen_task:
+        raise typer.BadParameter("Provide a TASK argument or pass `--demo hn` / `--demo compare`.")
+
+    result = run_harness(
+        chosen_task,
+        verify=verifier,
+        headed=headed,
+        hitl_enabled=not no_hitl,
+        max_requests=max_requests if max_requests > 0 else None,
+        max_attempts=max_attempts if max_attempts > 0 else None,
+        console=console,
+    )
+    print_harness_result(result, console=console, show_scratch=show_scratch)
 
 
 if __name__ == "__main__":

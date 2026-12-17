@@ -4,7 +4,7 @@ A domain-specific **Web Research & Hybrid Computer-Use Agent Harness** built in 
 
 See [PLAN.md](./PLAN.md) for the full architecture and step-by-step build guide.
 
-## Quickstart (Steps 1–3)
+## Quickstart (Steps 1–5)
 
 ```bash
 cd deepagent-harness
@@ -13,15 +13,15 @@ cp .env.example .env
 
 uv sync
 uv run harness info
+
+# Primary Autonomous Harness Command (Step 5: Full Lifecycle + Verify + In-Thread Retry!)
+uv run harness run --demo hn --headed                  # Demo 1: Live Hacker News Visual Verifier
+uv run harness run --demo compare --show-scratch       # Demo 2: Multi-Agent Framework Comparison Brief
+uv run harness run "Research Python PEP 723 inline script metadata and write a cited summary to /artifacts/pep723.md"
+
+# Earlier Step-by-Step Learning Demos
 uv run harness step1-demo
-
-# Step 2: Hybrid Browser Computer-Use + Web Research
-uv run harness step2-demo            # headless Chromium
-uv run harness step2-demo --headed   # watch Chromium click live on your screen!
-
-# Step 3: Two Subagents (`web-researcher` + `browser-operator`), AGENTS.md & Compaction
-uv run harness step3-demo --headed   # prints live subagent steps + /scratch/ RAM notes!
-
-# Step 4: Deterministic Guardrails + Terminal [y/N] Human-in-the-Loop Approval
-uv run harness step4-demo --headed   # blocks file:///etc/hostname & pauses for [y/n] approval!
+uv run harness step2-demo --headed
+uv run harness step3-demo --headed
+uv run harness step4-demo --headed
 ```
